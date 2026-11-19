@@ -2,7 +2,19 @@ import os
 import pathlib
 import warnings
 
-import graph_tool
+# `import graph_tool` was here, before `import torch`, because graph-tool
+# has to be imported first or its Boost symbols clash with torch's.
+#
+# It is removed because graph-tool is conda-only with no PyPI wheel, and
+# nothing on the molecular path uses it: it is reached only through
+# `src/analysis/spectre_utils.py`, which `main()` imports inside the
+# branch for the sbm / comm20 / planar / tree datasets below. The
+# molecular branch does not.
+#
+# **Consequence: the synthetic-graph datasets no longer run here.** If
+# they are ever wanted, restore this line and install graph-tool,
+# pyemd and PyGSP -- which means conda. See
+# docs/defog_environment.md in the thesis repo.
 import torch
 
 torch.cuda.empty_cache()

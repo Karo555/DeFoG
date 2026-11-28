@@ -15,6 +15,8 @@ from torch.distributions.categorical import Categorical
 
 from models.transformer_model import GraphTransformer
 
+import conditioning
+
 from metrics.train_metrics import TrainLossDiscrete
 from src import utils
 from flow_matching.noise_distribution import NoiseDistribution
@@ -43,6 +45,15 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         self.model_dtype = torch.float32
         self.conditional = cfg.general.conditional
         self.test_labels = test_labels
+
+        # The thesis project's conditioning interface (#103). None for an
+        # unconditional run. It is an nn.Module and is assigned here so
+        # that its projection, its learned null and its standardiser
+        # buffers are part of the checkpoint: a sampling run that
+        # refitted the statistics from whatever table was on disk would
+        # condition on a different scale than training did, and nothing
+        # downstream would say so.
+        self.target_condition = conditioning.from_infos(dataset_infos, cfg)
 
         # number of steps used for sampling
         self.sample_T = cfg.sample.sample_steps
@@ -121,8 +132,25 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             return
 
         if self.conditional:
-            if torch.rand(1) < 0.1:
-                data.y = torch.ones_like(data.y, device=self.device) * -1
+            # Was: `if torch.rand(1) < 0.1: data.y = ones_like(data.y) * -1`.
+            # Two defects in that line, both fatal for an embedding
+            # condition. The sentinel -1 is an ordinary value for a
+            # standardised vector, so the model cannot tell "dropped"
+            # from a real target and never learns a clean unconditional
+            # mode; and the draw is one per *batch*, so a batch of
+            # graphs with different targets gets one decision for all of
+            # them. `training_condition` projects the embedding, draws
+            # per row at the same rate, and substitutes the learned
+            # null. See `docs/defog_conditioning.md` in the thesis repo.
+            #
+            # `data.y` is the projected condition from here on. That is
+            # what the `y` slot carries; `true_y` below reaches
+            # `TrainLossDiscrete` but its `loss_y` is gated on
+            # `pred_y.numel() > 0`, which is 0 for the molecular
+            # datasets. A dataset with a non-zero output `y` dimension
+            # would put a cross-entropy over a float condition and has
+            # to be handled before it is used.
+            data.y = conditioning.training_condition(self.target_condition, data.y)
 
         dense_data, node_mask = utils.to_dense(
             data.x,
@@ -438,7 +466,18 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         E_t = F.one_hot(sampled_t.E, num_classes=noise_dims["E"])
 
         # step 5 - create the PlaceHolder
-        z_t = utils.PlaceHolder(X=X_t, E=E_t, y=y).type_as(X_t).mask(node_mask)
+        # **`.type_as(X_t)` removed, and it only ever affected `y`.**
+        # `X_t` and `E_t` are `F.one_hot` outputs, so they are already
+        # int64 and casting them to their own dtype did nothing. `y` is
+        # not: `PlaceHolder.type_as` casts all three, so a float
+        # condition was truncated to integers on its way into
+        # `noisy_data["y_t"]` -- a standardised embedding entry of 2.9
+        # arrived as 2, and -1.73 as -1. Training therefore saw a
+        # quantised condition while sampling, which builds `y_t`
+        # directly and never passes through here, saw the real one.
+        # Harmless for TLS, whose condition is already 0/1, which is
+        # why it survives upstream; fatal for anything continuous.
+        z_t = utils.PlaceHolder(X=X_t, E=E_t, y=y).mask(node_mask)
 
         noisy_data = {
             "t": t_float,
@@ -466,10 +505,17 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         save_final: int,
         num_nodes=None,
         save_visualization: bool = True,
+        target_embeddings=None,
     ):
         """
         :param batch_id: int
         :param batch_size: int
+        :param target_embeddings: (batch_size, embedding_dim) raw frozen
+            target vectors, one per sampled graph (#103). The caller
+            keeps the mapping from row to target: it is what makes a
+            generated molecule attributable to the target it was
+            conditioned on, which #27 needs and this method does not
+            record.
         :param num_nodes: int, <int>tensor (batch_size) (optional) for specifying number of nodes
         :param save_final: int: number of predictions to save to file
         :param keep_chain: int: number of chains to save to file
@@ -508,6 +554,26 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             elif "tls" in self.cfg.dataset.name:
                 z_T.y = torch.zeros(batch_size, 1).to(self.device)
                 z_T.y[: batch_size // 2] = 1
+            elif target_embeddings is not None:
+                # The thesis project's targets (#103). `target_embeddings`
+                # is (batch_size, embedding_dim) of **raw** frozen
+                # vectors; the projection and the standardiser are the
+                # module's, so sampling and training share them exactly.
+                # In eval mode `TargetCondition` drops nothing, which is
+                # the point: a sampler that silently dropped 10% of a
+                # batch would be partly unconditional and the molecules
+                # would still look fine.
+                if target_embeddings.size(0) != batch_size:
+                    raise conditioning.ConditionError(
+                        "target_embeddings has %d rows for a batch of %d; "
+                        "every sampled graph needs its own condition, and "
+                        "which target each molecule was drawn for has to "
+                        "be recorded beside it."
+                        % (target_embeddings.size(0), batch_size)
+                    )
+                z_T.y = self.target_condition(
+                    target_embeddings.to(self.device).float()
+                )
             else:
                 raise NotImplementedError
         X, E, y = z_T.X, z_T.E, z_T.y
@@ -707,32 +773,51 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         )
 
         if self.conditional:
-            uncond_y = torch.ones_like(y_t, device=self.device) * -1
-            noisy_data["y_t"] = uncond_y
+            # The learned null, not the sentinel -1: see `training_step`.
+            uncond_y = self.target_condition.unconditional(y_t.size(0))
+            noisy_data["y_t"] = uncond_y.to(y_t.device)
 
             extra_data = self.compute_extra_data(noisy_data)
             pred = self.forward(noisy_data, extra_data, node_mask)
 
-            pred_X = F.softmax(pred.X, dim=-1)  # bs, n, d0
-            pred_E = F.softmax(pred.E, dim=-1)  # bs, n, n, d0
+            pred_X_uncond = F.softmax(pred.X, dim=-1)  # bs, n, d0
+            pred_E_uncond = F.softmax(pred.E, dim=-1)  # bs, n, n, d0
+
+            # **`G_1_pred_uncond`, not `G_1_pred`.** The released code
+            # passes the *conditional* prediction here, so the two rate
+            # matrices come from one model output, the interpolation
+            # below returns its input and `guidance_weight` does
+            # nothing. The unconditional forward pass was computed and
+            # thrown away. This is the defect
+            # `docs/defog_conditioning.md` records as #3, and it can
+            # only be fixed at this call site: the two calls sample
+            # through `multinomial`, so they return different tensors
+            # and no equality check downstream would catch it.
+            G_1_pred_uncond = pred_X_uncond, pred_E_uncond
 
             R_t_X_uncond, R_t_E_uncond = (
                 self.rate_matrix_designer.compute_graph_rate_matrix(
                     t,
                     node_mask,
                     G_t,
-                    G_1_pred,
+                    G_1_pred_uncond,
                 )
             )
 
+            # `conditioning.guided_rate_matrix` rather than the
+            # expression that was here. Same formula, three corrections:
+            # the structural zeros `stabilize_rate_matrix` puts in stay
+            # zero instead of being revived by the `1e-6` inside the log
+            # (at the shipped `guidance_weight: 2.0`, an entry that is 0
+            # unconditionally and 0.5 conditionally came out at
+            # 250,001), negative inputs raise instead of becoming NaN,
+            # and the amplification is bounded.
             guidance_weight = self.cfg.general.guidance_weight
-            R_t_X = torch.exp(
-                torch.log(R_t_X_uncond + 1e-6) * (1 - guidance_weight)
-                + torch.log(R_t_X + 1e-6) * guidance_weight
+            R_t_X = conditioning.guided_rate_matrix(
+                R_t_X, R_t_X_uncond, guidance_weight
             )
-            R_t_E = torch.exp(
-                torch.log(R_t_E_uncond + 1e-6) * (1 - guidance_weight)
-                + torch.log(R_t_E + 1e-6) * guidance_weight
+            R_t_E = conditioning.guided_rate_matrix(
+                R_t_E, R_t_E_uncond, guidance_weight
             )
 
         prob_X, prob_E = self.compute_step_probs(

@@ -1,0 +1,89 @@
+# @package _global_
+#
+# Target-conditioned fine-tuning for the thesis project (#25, wired by
+# #103). Launch as
+#
+#   python main.py +experiment=thesis_targets dataset=<the dataset #102 adds>
+#
+# plus the three values a run must state for itself, which are null
+# here on purpose so that forgetting one is an error rather than a
+# default:
+#
+#   general.fine_tune_from=<pretrained DeFoG checkpoint>
+#   general.frozen_rows_sha256=<the conditioning table's pin>
+#   general.name=<run id>
+#
+# `scripts/slurm/defog_finetune.sbatch` in the thesis repository passes
+# all three and handles the chaining; this file is the record of what a
+# run is, and nothing important should be passed as a bare override
+# that is not in it.
+general:
+    name: null              # the run id; the job script sets it
+    gpus: 1
+    wandb: 'disabled'       # Helios compute nodes: no interactive login
+    test_only: null
+    evaluate_all_checkpoints: False
+
+    # **Checkpoint cadence, and the reason it is low.** `main.py` builds
+    # `ModelCheckpoint(every_n_epochs=sample_every_val *
+    # check_val_every_n_epochs)`, so these two values decide how much
+    # work a killed job loses. The GPU partition caps a job at 48 h and
+    # this run is chained across several of them: TLS's 2000 x 1 would
+    # mean a 48-hour job writes nothing at all and the next job in the
+    # chain starts from the beginning.
+    #
+    # Validation also samples, which is the expensive part, so these are
+    # not free. 5 is a compromise to revisit once an epoch has been
+    # timed on real data -- the job script refuses a cadence that cannot
+    # write inside a wall.
+    check_val_every_n_epochs: 5
+    sample_every_val: 1
+
+    samples_to_generate: 256
+    samples_to_save: 16
+    chains_to_save: 1
+
+    # Conditional generation on the frozen target embedding.
+    conditional: True
+    condition_dim: 32
+    condition_dropout: 0.1
+
+    # Guidance is applied at sampling only. The released interpolation
+    # was a no-op; #103 fixes it, so this value now does something and
+    # has to be swept rather than inherited.
+    guidance_weight: 2.0
+
+    # Both null: a run states them, or it does not start.
+    fine_tune_from: null
+    frozen_rows_sha256: null
+
+train:
+    # A fine-tune, not a training run from scratch. The number is a
+    # placeholder until an epoch has been timed on the real pair set;
+    # what matters here is that it is far below DeFoG's 1000 for QM9.
+    n_epochs: 100
+    batch_size: 256
+    save_model: True
+
+    # Below DeFoG's 2e-4, because this starts from trained weights and
+    # the only thing that has to move far is the conditioning
+    # projection, which starts at zero.
+    lr: 0.00005
+
+sample:
+    sample_steps: 500
+    time_distortion: 'polydec'
+    omega: 0
+    eta: 0
+
+model:
+    # Must match the pretrained checkpoint being fine-tuned from:
+    # `load_pretrained_weights` refuses a state dict whose shapes
+    # differ in anything but the y slot's condition columns, so a
+    # mismatch here is an error at startup rather than a bad run.
+    n_layers: 9
+    transition: marginal
+
+dataset:
+    pin_memory: True
+    num_workers: 8

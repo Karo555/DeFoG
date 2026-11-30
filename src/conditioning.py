@@ -70,15 +70,163 @@ def from_infos(dataset_infos, cfg):
             "with the conditioning table." % ", ".join(missing)
         )
 
+    embedding_dim = int(dataset_infos.condition_embedding_dim)
+    condition_dim = int(cfg.general.condition_dim)
+
+    # **The `y` slot is sized for the projection, not for the raw
+    # embedding.** `input_dims["y"]` decides `mlp_in_y`'s width
+    # (`transformer_model.py:281-282`), and what reaches it is
+    # `TargetCondition`'s output: condition_dim columns, then the
+    # structural extras, then the timestep. A dataset that declared the
+    # slot as embedding_dim + extras would build a layer wide enough to
+    # accept the batch and read the condition in the wrong columns, and
+    # the run would train.
+    slot = int(dataset_infos.input_dims["y"])
+    if slot < condition_dim:
+        raise ConditionError(
+            "dataset_infos.input_dims['y'] is %d, narrower than "
+            "condition_dim=%d. The slot has to hold the projected "
+            "condition and the structural extras." % (slot, condition_dim)
+        )
+    if embedding_dim != condition_dim and slot >= embedding_dim:
+        raise ConditionError(
+            "dataset_infos.input_dims['y'] is %d, which is at least the raw "
+            "embedding width (%d) while condition_dim is %d. The dataset "
+            "sized the y slot for the embedding rather than for the "
+            "projection. It must be condition_dim plus the structural extra "
+            "features." % (slot, embedding_dim, condition_dim)
+        )
+
     mean = np.asarray(dataset_infos.condition_mean, dtype=np.float32)
     std = np.asarray(dataset_infos.condition_std, dtype=np.float32)
     return TargetCondition(
-        embedding_dim=int(dataset_infos.condition_embedding_dim),
-        condition_dim=int(cfg.general.condition_dim),
+        embedding_dim=embedding_dim,
+        condition_dim=condition_dim,
         mean=mean,
         std=std,
         dropout=float(cfg.general.condition_dropout),
     )
+
+
+# The one parameter whose shape changes when a condition is added, and
+# the layer the condition enters through.
+Y_INPUT_WEIGHT = "model.mlp_in_y.0.weight"
+Y_INPUT_BIAS = "model.mlp_in_y.0.bias"
+
+# Parameters that a pretrained unconditional checkpoint cannot have.
+NEW_PREFIX = "target_condition."
+
+
+def load_pretrained_weights(model, path, condition_dim, map_location="cpu"):
+    """Start a conditional fine-tune from an unconditional checkpoint.
+
+    DeFoG's `general.resume` goes to `trainer.fit(ckpt_path=...)`, which
+    restores the optimiser and the epoch counter as well: that is
+    resuming an interrupted run of the *same* model, which is what the
+    chained job needs. It is not fine-tuning. This is the other path --
+    weights only, fresh optimiser, epoch 0 -- and DeFoG documents
+    neither it nor the shape problem below.
+
+    **`mlp_in_y` is wider here than in the checkpoint.** The condition
+    occupies the leading columns of the `y` slot
+    (`transformer_model.py:336-339`: the slot, then the timestep
+    embedding), so an unconditional checkpoint's first `y` layer is
+    missing exactly `condition_dim` input columns. The pretrained
+    columns are copied into the trailing block and the condition's
+    columns keep the fresh initialisation.
+
+    **The condition's columns are not zeroed, deliberately.**
+    `TargetCondition`'s projection already starts at zero, which makes
+    the fine-tune begin as an exact copy of the pretrained model.
+    Zeroing these columns as well is a dead fixed point: the projection's
+    gradient is zero because the columns are zero, and the columns'
+    gradient is zero because the condition is zero, so neither ever
+    moves and the run reports ordinary losses while learning nothing.
+    An early draft of `docs/defog_conditioning.md` prescribed exactly
+    that.
+
+    Everything else must match. A missing key that is not the new
+    module, or any unexpected key, means the checkpoint is a different
+    architecture and the load is refused rather than completed in part.
+    """
+    blob = torch.load(path, map_location=map_location)
+    state = blob.get("state_dict", blob)
+    if not isinstance(state, dict) or not state:
+        raise ConditionError(
+            "%s holds no state_dict, so it is not a checkpoint this can "
+            "start from." % (path,)
+        )
+
+    target = model.state_dict()
+    if Y_INPUT_WEIGHT in state and Y_INPUT_WEIGHT in target:
+        state = dict(state)
+        state[Y_INPUT_WEIGHT] = _widen_y_input(
+            state[Y_INPUT_WEIGHT], target[Y_INPUT_WEIGHT], condition_dim
+        )
+
+    missing, unexpected = model.load_state_dict(state, strict=False)
+
+    unexpected = list(unexpected)
+    if unexpected:
+        raise ConditionError(
+            "the checkpoint carries %d parameter(s) this model does not "
+            "have, so it is a different architecture: %s"
+            % (len(unexpected), sorted(unexpected)[:6])
+        )
+    stray = [name for name in missing if not name.startswith(NEW_PREFIX)]
+    if stray:
+        raise ConditionError(
+            "%d parameter(s) of this model are absent from the checkpoint "
+            "and are not the conditioning module, so they would train from "
+            "scratch beside pretrained weights: %s"
+            % (len(stray), sorted(stray)[:6])
+        )
+    if len(missing) == len(target):
+        raise ConditionError(
+            "no parameter of this model was found in %s; nothing was "
+            "loaded." % (path,)
+        )
+    return sorted(missing)
+
+
+def _widen_y_input(pretrained, current, condition_dim):
+    """The checkpoint's `mlp_in_y` weight, widened by `condition_dim`.
+
+    Returns `pretrained` unchanged when the widths already agree, which
+    is the case when resuming a conditional run rather than starting
+    one.
+    """
+    if pretrained.shape == current.shape:
+        return pretrained
+    if pretrained.dim() != 2 or current.dim() != 2:
+        raise ConditionError(
+            "%s is not a matrix in one of the two models: %s against %s"
+            % (Y_INPUT_WEIGHT, tuple(pretrained.shape), tuple(current.shape))
+        )
+    if pretrained.shape[0] != current.shape[0]:
+        raise ConditionError(
+            "%s has %d output(s) in the checkpoint and %d here, so the "
+            "hidden width differs and this is not the same model."
+            % (Y_INPUT_WEIGHT, pretrained.shape[0], current.shape[0])
+        )
+    expected = pretrained.shape[1] + condition_dim
+    if current.shape[1] != expected:
+        raise ConditionError(
+            "%s has %d input columns in the checkpoint and %d here; adding a "
+            "condition of %d should give %d. The y slot does not differ by "
+            "the condition alone, so which columns are the pretrained ones "
+            "cannot be established."
+            % (
+                Y_INPUT_WEIGHT,
+                pretrained.shape[1],
+                current.shape[1],
+                condition_dim,
+                expected,
+            )
+        )
+    widened = current.detach().clone()
+    widened[:, condition_dim:] = pretrained
+    return widened
 
 
 def training_condition(module, y, generator=None):

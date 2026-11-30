@@ -29,6 +29,7 @@ from src import utils
 from metrics.abstract_metrics import TrainAbstractMetricsDiscrete
 from graph_discrete_flow_model import GraphDiscreteFlowModel
 from models.extra_features import DummyExtraFeatures, ExtraFeatures
+import conditioning
 
 
 warnings.filterwarnings("ignore", category=PossibleUserWarning)
@@ -221,6 +222,30 @@ def main(cfg: DictConfig):
 
     utils.create_folders(cfg)
     model = GraphDiscreteFlowModel(cfg=cfg, **model_kwargs)
+
+    # Fine-tune from a pretrained checkpoint (#103). Distinct from
+    # `general.resume`, which goes to `trainer.fit(ckpt_path=...)` and
+    # restores the optimiser and the epoch counter too -- that is
+    # resuming this run after the wall, not starting from another model.
+    # Both at once is refused: it would load weights and then have them
+    # overwritten by the resume, silently.
+    if cfg.general.fine_tune_from:
+        if cfg.general.resume:
+            raise ValueError(
+                "general.fine_tune_from and general.resume are both set. "
+                "The resume would overwrite the fine-tuned weights with the "
+                "checkpoint's own. Pass fine_tune_from for the first job of "
+                "a chain and resume for the rest."
+            )
+        fresh = conditioning.load_pretrained_weights(
+            model,
+            hydra.utils.to_absolute_path(cfg.general.fine_tune_from),
+            condition_dim=int(cfg.general.condition_dim),
+        )
+        print(
+            f"[fine-tune] loaded {cfg.general.fine_tune_from}; "
+            f"{len(fresh)} parameter(s) start fresh: {fresh}"
+        )
 
     callbacks = []
     if cfg.train.save_model:

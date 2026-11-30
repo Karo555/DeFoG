@@ -27,5 +27,33 @@ save_samples: True  # Save samples at the final test step or not, normally only 
 
 # Conditional Generation
 conditional: False
-target: 'k2' 
+target: 'k2'
 guidance_weight: 2.0
+
+# Target conditioning (thesis issue #103). Read by src/conditioning.py.
+#
+# condition_dim is the width the frozen target embedding is projected
+# to, and it is the knob between "the condition is a fraction of the y
+# slot" and "the condition is almost all of it": the slot normally holds
+# a handful of structural features plus the timestep, so the raw 256
+# dimensions would dominate it. The dataset must size input_dims['y']
+# for this width, not for the embedding's.
+condition_dim: 32
+
+# Per-graph dropout rate for classifier-free guidance. 0.1 is DeFoG's
+# own rate and the usual one; it is a key here so a run records it
+# rather than inheriting it from a literal in the source.
+condition_dropout: 0.1
+
+# Weights-only start from a pretrained checkpoint, with a fresh
+# optimiser and epoch 0. Not the same as `resume` above, which restores
+# the optimiser and the epoch and is what a chained job uses after the
+# wall. Setting both is refused.
+fine_tune_from: null
+
+# The `rows_sha256` of the frozen conditioning table this run is
+# allowed to read (thesis issues #20, #101). The pin is what makes a
+# generator run attributable to one export: a table re-exported under
+# the same filename would otherwise feed a run and nothing would say
+# so. Required for a conditional run.
+frozen_rows_sha256: null

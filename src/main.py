@@ -91,7 +91,9 @@ def main(cfg: DictConfig):
         )
 
 
-    elif dataset_config["name"] in ["qm9", "guacamol", "moses", "zinc"]:
+    elif dataset_config["name"] in [
+        "qm9", "guacamol", "moses", "zinc", "thesis_targets"
+    ]:
         from metrics.molecular_metrics import (
             TrainMolecularMetrics,
             SamplingMolecularMetrics,
@@ -141,6 +143,21 @@ def main(cfg: DictConfig):
                 dataset_infos=dataset_infos,
                 evaluate_datasets=False,
             )
+        elif dataset_config["name"] == "thesis_targets":
+            from datasets import thesis_targets_dataset
+
+            datamodule = thesis_targets_dataset.ThesisTargetsDataModule(cfg)
+            dataset_infos = thesis_targets_dataset.ThesisTargetsInfos(
+                datamodule=datamodule, cfg=cfg
+            )
+            # Before compute_input_output_dims below, which uses it to
+            # size the y slot for the projection rather than for the raw
+            # embedding. Passing it here rather than reading cfg inside
+            # the infos keeps one place that decides the width.
+            dataset_infos.set_condition_dim(cfg.general.condition_dim)
+            # The fine-tuning set's own molecules: novelty is measured
+            # against them, not against the whole of ChEMBL.
+            dataset_smiles = thesis_targets_dataset.get_smiles(datamodule)
         else:
             raise ValueError("Dataset not implemented")
 

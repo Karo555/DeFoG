@@ -1,0 +1,21 @@
+# The generator's fine-tuning set: ChEMBL actives on training-fold
+# targets, each paired with its target's frozen embedding (thesis #102).
+#
+# `datadir/raw/` must hold defog_pairs.csv and defog_condition.npz,
+# built by `uv run python -m thesis.generate.dataset <run-id>` on the
+# thesis side. They are not downloadable: they depend on the split, on
+# the frozen conditioning table and on ChEMBL.
+name: 'thesis_targets'
+datadir: 'data/thesis_targets/'
+
+# Hydrogens are implicit, as for every molecular dataset here: the
+# stored SMILES come from thesis.data.standardize, which is RDKit
+# canonical with no explicit H.
+remove_h: True
+
+# No FCD: it needs a pretrained ChemNet and the comparison would be
+# against a reference set this project does not use.
+compute_fcd: False
+
+random_subset: null
+pin_memory: True

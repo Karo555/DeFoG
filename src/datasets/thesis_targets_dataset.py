@@ -46,6 +46,7 @@ the condition in the wrong columns while training normally.
 `conditioning.from_infos` refuses a run where it was not corrected.
 """
 
+import json
 import os
 import os.path as osp
 import pathlib
@@ -66,6 +67,7 @@ import condition as C
 
 PAIRS_FILE = "defog_pairs.csv"
 CONDITION_FILE = "defog_condition.npz"
+MANIFEST_FILE = "defog_dataset_manifest.json"
 
 # The bond types the thesis side screens for, in the order it records.
 BONDS = {BT.SINGLE: 0, BT.DOUBLE: 1, BT.TRIPLE: 2}
@@ -89,7 +91,10 @@ class ThesisTargetsDataset(InMemoryDataset):
 
     @property
     def raw_file_names(self):
-        return [PAIRS_FILE, CONDITION_FILE]
+        # The manifest too: the run's pin is checked against it, so a
+        # raw dir staged without it has to fail here rather than three
+        # steps later.
+        return [PAIRS_FILE, CONDITION_FILE, MANIFEST_FILE]
 
     @property
     def processed_file_names(self):
@@ -248,6 +253,24 @@ class ThesisTargetsInfos(AbstractDatasetInfos):
         self.condition_node_ids = np.asarray(blob["node_id"])
         self.condition_vectors = vectors
         self.condition_folds = folds
+
+        # The pin `main.py` asserts against `general.frozen_rows_sha256`
+        # (#20, #101). Read from the manifest the thesis side wrote
+        # beside the table, so it describes the bytes actually loaded
+        # rather than being copied into the run config by hand.
+        manifest_path = osp.join(
+            datamodule.datasets["train"].raw_dir, MANIFEST_FILE
+        )
+        if not osp.exists(manifest_path):
+            raise FileNotFoundError(
+                "%s is missing, so the conditioning table cannot be "
+                "identified and the run's pin cannot be checked. It is "
+                "written beside the other two by "
+                "`python -m thesis.generate.dataset <run-id>`." % manifest_path
+            )
+        with open(manifest_path) as handle:
+            manifest = json.load(handle)
+        self.condition_rows_sha256 = manifest["condition"]["rows_sha256"]
 
     def compute_input_output_dims(self, datamodule, extra_features, domain_features):
         """DeFoG's widths, with the `y` slot sized for the projection.

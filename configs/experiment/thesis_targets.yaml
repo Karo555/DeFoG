@@ -34,8 +34,15 @@ general:
     #
     # Validation also samples, which is the expensive part, so these are
     # not free. 5 is a compromise to revisit once an epoch has been
-    # timed on real data -- the job script refuses a cadence that cannot
-    # write inside a wall.
+    # timed on real data.
+    #
+    # **Nothing checks this automatically, and nothing can**: whether a
+    # cadence writes inside a 48-hour wall depends on how long an epoch
+    # takes, which is not known until one has run. An earlier version
+    # of this comment claimed the job script refuses such a cadence; it
+    # does not. What it does is refuse to *restart*: a successor that
+    # finds no checkpoint fails and says to look at the cadence, rather
+    # than silently beginning again at epoch 0.
     check_val_every_n_epochs: 5
     sample_every_val: 1
 
@@ -43,10 +50,17 @@ general:
     samples_to_save: 16
     chains_to_save: 1
 
-    # Conditional generation on the frozen target embedding.
+    # Conditional generation on the frozen target embedding. Both keys:
+    # `conditional` turns DeFoG's conditioning on at all, and
+    # `target_conditioning` selects the thesis path within it rather
+    # than the sentinel-null one QM9 and TLS use.
     conditional: True
+    target_conditioning: True
     condition_dim: 32
     condition_dropout: 0.1
+
+    # Sampling draws its targets from the thesis split's test fold.
+    sample_fold: 'test'
 
     # Guidance is applied at sampling only. The released interpolation
     # was a no-op; #103 fixes it, so this value now does something and

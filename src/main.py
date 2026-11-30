@@ -238,6 +238,33 @@ def main(cfg: DictConfig):
     }
 
     utils.create_folders(cfg)
+    # **The pin, asserted rather than merely recorded (#20, #101).**
+    # `general.frozen_rows_sha256` names the conditioning table this run
+    # is allowed to read; the dataset exposes the digest of the table it
+    # actually loaded. Without this comparison the key was inert and a
+    # table re-exported under the same filename would feed a run with
+    # nothing to say so -- which is the failure #20 exists to prevent.
+    if getattr(cfg.general, "target_conditioning", False):
+        pinned = cfg.general.frozen_rows_sha256
+        loaded = getattr(dataset_infos, "condition_rows_sha256", None)
+        if not pinned:
+            raise ValueError(
+                "general.frozen_rows_sha256 is unset. A target-conditioned "
+                "run pins the conditioning table it reads."
+            )
+        if loaded is None:
+            raise ValueError(
+                "the dataset does not report condition_rows_sha256, so the "
+                "table it loaded cannot be checked against the pin."
+            )
+        if str(pinned) != str(loaded):
+            raise ValueError(
+                "general.frozen_rows_sha256 is %s but the dataset loaded a "
+                "table whose rows_sha256 is %s. Every target would be "
+                "conditioned on a vector from another export."
+                % (pinned, loaded)
+            )
+
     model = GraphDiscreteFlowModel(cfg=cfg, **model_kwargs)
 
     # Fine-tune from a pretrained checkpoint (#103). Distinct from

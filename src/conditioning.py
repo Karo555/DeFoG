@@ -51,13 +51,28 @@ REQUIRED_INFOS = ("condition_mean", "condition_std", "condition_embedding_dim")
 
 
 def from_infos(dataset_infos, cfg):
-    """Build the `TargetCondition` for this run, or `None` if unconditional.
+    """The `TargetCondition` for this run, or `None` for every other kind.
 
-    Reads `cfg.general.conditional`, `cfg.general.condition_dim` and
-    `cfg.general.condition_dropout`, and the standardiser from
-    `dataset_infos`.
+    Reads `cfg.general.conditional`, `cfg.general.target_conditioning`,
+    `cfg.general.condition_dim` and `cfg.general.condition_dropout`, and
+    the standardiser from `dataset_infos`.
+
+    **`None` is not only the unconditional case.** DeFoG's own
+    conditional datasets -- QM9 on `mu`/`homo`, TLS on its class label
+    -- put a handful of scalars in `y` and use the sentinel null, and
+    they must go on working: #24's smoke test is a QM9 run. So the
+    target-conditioning path is selected by `target_conditioning`,
+    which only the thesis dataset's experiment sets, and everything
+    else takes the upstream path unchanged.
+
+    An earlier version keyed on `conditional` alone and raised for
+    QM9 and TLS, which stopped them constructing at all.
     """
     if not cfg.general.conditional:
+        return None
+    if not getattr(cfg.general, "target_conditioning", False):
+        # An upstream conditional run: `y` is whatever its dataset puts
+        # there and the sentinel is its null. Nothing here applies.
         return None
 
     missing = [name for name in REQUIRED_INFOS if getattr(dataset_infos, name, None) is None]
@@ -88,7 +103,14 @@ def from_infos(dataset_infos, cfg):
             "condition_dim=%d. The slot has to hold the projected "
             "condition and the structural extras." % (slot, condition_dim)
         )
-    if embedding_dim != condition_dim and slot >= embedding_dim:
+    # **Only when the projection is narrower than the embedding.** With
+    # `condition_dim >= embedding_dim` a correctly sized slot is already
+    # at least `embedding_dim` wide, so the old `embedding_dim !=
+    # condition_dim` form rejected it -- a false positive that grows as
+    # condition_dim approaches the embedding's width. The mis-sizing
+    # this catches can only look like this when the slot is meant to be
+    # the narrower of the two.
+    if condition_dim < embedding_dim and slot >= embedding_dim:
         raise ConditionError(
             "dataset_infos.input_dims['y'] is %d, which is at least the raw "
             "embedding width (%d) while condition_dim is %d. The dataset "

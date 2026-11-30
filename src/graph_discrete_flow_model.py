@@ -150,7 +150,18 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             # datasets. A dataset with a non-zero output `y` dimension
             # would put a cross-entropy over a float condition and has
             # to be handled before it is used.
-            data.y = conditioning.training_condition(self.target_condition, data.y)
+            if self.target_condition is not None:
+                data.y = conditioning.training_condition(
+                    self.target_condition, data.y
+                )
+            else:
+                # An upstream conditional dataset -- QM9 on mu/homo, TLS
+                # on its class label. Its `y` is a handful of scalars
+                # and the sentinel is its null, so the line below is
+                # upstream's, kept verbatim. Only the target-conditioned
+                # path above replaces it.
+                if torch.rand(1) < 0.1:
+                    data.y = torch.ones_like(data.y, device=self.device) * -1
 
         dense_data, node_mask = utils.to_dense(
             data.x,
@@ -288,6 +299,48 @@ class GraphDiscreteFlowModel(pl.LightningModule):
 
             self.print("Finished testing.")
 
+    def _draw_targets(self, batch_size):
+        """Targets for one sampling batch, and their raw vectors (#103).
+
+        `(None, None)` unless this is the target-conditioned path, so
+        every other dataset samples exactly as upstream does.
+
+        **The fold is the thesis split's, and it defaults to test.**
+        Phase 2 is reported on test targets, as #20 records; validation
+        sampling during training uses the same mechanism, which is why
+        the choice is a config key rather than a literal.
+
+        Drawn with replacement: there are far fewer held-out targets
+        than molecules to generate, and each molecule records the
+        target it was drawn for, so #27 can group afterwards.
+        """
+        if self.target_condition is None:
+            return None, None
+        infos = self.dataset_info
+        missing = [
+            name for name in ("targets_in_fold", "embeddings_for")
+            if not hasattr(infos, name)
+        ]
+        if missing:
+            raise conditioning.ConditionError(
+                "this is a target-conditioned run but its dataset_infos has "
+                "no %s, so there is nothing to condition a sample on. The "
+                "thesis dataset supplies both (#102)." % ", ".join(missing)
+            )
+        fold = getattr(self.cfg.general, "sample_fold", "test")
+        node_ids = infos.targets_in_fold(fold)
+        if len(node_ids) == 0:
+            raise conditioning.ConditionError(
+                "no target is in fold %r of the conditioning table, so a "
+                "conditional sample cannot be drawn. general.sample_fold "
+                "names the thesis split's folds: train, val, test." % fold
+            )
+        picked = torch.randint(
+            len(node_ids), (batch_size,), device="cpu"
+        ).tolist()
+        chosen = [int(node_ids[i]) for i in picked]
+        return chosen, infos.embeddings_for(chosen)
+
     def sample(self, is_test, save_samples, save_visualization):
 
         # Load generated samples if they exist
@@ -333,6 +386,12 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             to_save = min(samples_left_to_save, bs)
             chains_save = min(chains_left_to_save, bs)
             num_chain_steps = min(self.number_chain_steps, self.sample_T)
+            # Which targets this batch is drawn for (#103). None for
+            # every path but the target-conditioned one. Without this
+            # `sample_batch` reached its `raise NotImplementedError`
+            # on the first validation sampling pass -- Lightning's
+            # sanity check, before any checkpoint is written.
+            cur_targets, cur_embeddings = self._draw_targets(to_generate)
             cur_samples, cur_labels = self.sample_batch(
                 graph_id,
                 to_generate,
@@ -341,6 +400,8 @@ class GraphDiscreteFlowModel(pl.LightningModule):
                 keep_chain=chains_save,
                 number_chain_steps=num_chain_steps,
                 save_visualization=save_visualization,
+                target_embeddings=cur_embeddings,
+                target_node_ids=cur_targets,
             )
             samples.extend(cur_samples)
             labels.extend(cur_labels)
@@ -506,6 +567,7 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         num_nodes=None,
         save_visualization: bool = True,
         target_embeddings=None,
+        target_node_ids=None,
     ):
         """
         :param batch_id: int
@@ -663,7 +725,16 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             atom_types = X[i, :n].cpu()
             edge_types = E[i, :n, :n].cpu()
             molecule_list.append([atom_types, edge_types])
-            label_list.append(y[i].cpu())
+            # **The target's id, not the condition vector.** `y` is the
+            # projected condition here, 32 floats that cannot be
+            # inverted to a target, and the labels are what #27 joins a
+            # generated molecule to the target it was drawn for. For an
+            # upstream conditional dataset `y` *is* the label -- mu,
+            # homo, the TLS class -- so that case keeps it.
+            if target_node_ids is not None:
+                label_list.append(int(target_node_ids[i]))
+            else:
+                label_list.append(y[i].cpu())
 
         if self.visualization_tools is not None and save_visualization:
             # Visualize chains
@@ -773,9 +844,15 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         )
 
         if self.conditional:
-            # The learned null, not the sentinel -1: see `training_step`.
-            uncond_y = self.target_condition.unconditional(y_t.size(0))
-            noisy_data["y_t"] = uncond_y.to(y_t.device)
+            # The learned null for the target-conditioned path; the
+            # sentinel for an upstream conditional dataset, whose null
+            # it is. See `training_step`.
+            if self.target_condition is not None:
+                uncond_y = self.target_condition.unconditional(y_t.size(0))
+                uncond_y = uncond_y.to(y_t.device)
+            else:
+                uncond_y = torch.ones_like(y_t, device=self.device) * -1
+            noisy_data["y_t"] = uncond_y
 
             extra_data = self.compute_extra_data(noisy_data)
             pred = self.forward(noisy_data, extra_data, node_mask)

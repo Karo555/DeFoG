@@ -32,6 +32,21 @@ guidance_weight: 2.0
 
 # Target conditioning (thesis issue #103). Read by src/conditioning.py.
 #
+# **This, not `conditional`, selects the thesis path.** DeFoG's own
+# conditional datasets -- QM9 on mu/homo, TLS on its class label -- put
+# a handful of scalars in `y` and use the sentinel null, and they go on
+# working unchanged: #24's smoke test is one of them. Only a dataset
+# that supplies a frozen target embedding and its standardiser sets
+# this, and only then are the projection, the learned null and the
+# target-id labels used.
+target_conditioning: False
+
+# Which fold of the **thesis** split sampling draws its targets from.
+# Phase 2 is reported on test targets (#20), and validation sampling
+# during training uses the same mechanism, so this is a key rather than
+# a literal.
+sample_fold: 'test'
+#
 # condition_dim is the width the frozen target embedding is projected
 # to, and it is the knob between "the condition is a fraction of the y
 # slot" and "the condition is almost all of it": the slot normally holds

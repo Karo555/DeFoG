@@ -46,6 +46,7 @@ the condition in the wrong columns while training normally.
 `conditioning.from_infos` refuses a run where it was not corrected.
 """
 
+import hashlib
 import json
 import os
 import os.path as osp
@@ -258,9 +259,8 @@ class ThesisTargetsInfos(AbstractDatasetInfos):
         # (#20, #101). Read from the manifest the thesis side wrote
         # beside the table, so it describes the bytes actually loaded
         # rather than being copied into the run config by hand.
-        manifest_path = osp.join(
-            datamodule.datasets["train"].raw_dir, MANIFEST_FILE
-        )
+        raw_dir = datamodule.datasets["train"].raw_dir
+        manifest_path = osp.join(raw_dir, MANIFEST_FILE)
         if not osp.exists(manifest_path):
             raise FileNotFoundError(
                 "%s is missing, so the conditioning table cannot be "
@@ -271,6 +271,36 @@ class ThesisTargetsInfos(AbstractDatasetInfos):
         with open(manifest_path) as handle:
             manifest = json.load(handle)
         self.condition_rows_sha256 = manifest["condition"]["rows_sha256"]
+
+        # **The pin names the export; this checks the file.** The npz
+        # holds a filtered, re-sorted subset of the export's rows, so
+        # the export's `rows_sha256` can never be a digest of it --
+        # which left the file actually trained from with no identity at
+        # all. The thesis side records a sha256 of the bytes it wrote
+        # (`np.savez` is deterministic), and this is where it is
+        # compared, because a conditioning table swapped underneath a
+        # run is the failure #20 exists to prevent and it would
+        # otherwise be invisible.
+        expected = (manifest.get("fork_files") or {}).get(CONDITION_FILE)
+        if not expected:
+            raise ValueError(
+                "%s records no digest for %s, so the conditioning file "
+                "cannot be verified. Rebuild it with "
+                "`python -m thesis.generate.dataset <run-id>`."
+                % (MANIFEST_FILE, CONDITION_FILE)
+            )
+        digest = hashlib.sha256()
+        with open(osp.join(raw_dir, CONDITION_FILE), "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        actual = digest.hexdigest()
+        if actual != expected:
+            raise ValueError(
+                "%s hashes to %s but %s records %s. The conditioning table "
+                "is not the one this dataset was built from: every target "
+                "would be conditioned on another export's vectors."
+                % (CONDITION_FILE, actual, MANIFEST_FILE, expected)
+            )
 
     def compute_input_output_dims(self, datamodule, extra_features, domain_features):
         """DeFoG's widths, with the `y` slot sized for the projection.

@@ -119,7 +119,13 @@ class ThesisTargetsDataset(InMemoryDataset):
             int(node_id): row
             for node_id, row in zip(blob["node_id"], blob["embedding"])
         }
-        atom_decoder = sorted_atom_types(pairs)
+        # The manifest is one of `raw_file_names`, so it is present by
+        # construction. Passed in because *this* is the call that bakes
+        # the one-hot columns into the cached .pt: a vocabulary that
+        # disagreed with the manifest would survive every later run.
+        with open(osp.join(self.raw_dir, MANIFEST_FILE)) as handle:
+            manifest = json.load(handle)
+        atom_decoder = sorted_atom_types(pairs, manifest)
         types = {symbol: index for index, symbol in enumerate(atom_decoder)}
 
         rows = pairs[pairs["monitor_fold"] == self.split]
@@ -169,23 +175,61 @@ class ThesisTargetsDataset(InMemoryDataset):
         torch.save(self.collate(data_list), self.processed_paths[0])
 
 
-def sorted_atom_types(pairs):
-    """The atom vocabulary, in the order the thesis side records.
+#: The atom vocabulary, fixed to `guacamol_dataset.atom_decoder` and in
+#: its order. Decided 4 Dec 2026, mirrored by
+#: `thesis.generate.dataset.ATOM_TYPES`, which screens anything else out
+#: and records this list in the manifest.
+#:
+#: **The order is the contract.** A one-hot column is an index into this
+#: tuple, and DeFoG's released GuacaMol checkpoint -- which the
+#: fine-tune starts from -- has columns that are indices into
+#: GuacaMol's list. The previous version ordered by frequency then
+#: symbol, which gives the same *set* in a different order: the
+#: checkpoint would load without error and every element would train as
+#: a different one.
+ATOM_TYPES = ["C", "N", "O", "F", "B", "Br", "Cl", "I", "P", "S", "Se", "Si"]
 
-    Recomputed from the molecules rather than read from the manifest so
-    that this file has one dependency fewer, and ordered by the same
-    rule -- frequency, then symbol -- so the one-hot columns match what
-    the manifest describes. A mismatch would make the recorded
-    vocabulary a wrong description of the model's inputs.
+
+def sorted_atom_types(pairs, manifest=None):
+    """The atom vocabulary: `ATOM_TYPES`, checked against the data.
+
+    Not derived from the molecules any more -- see `ATOM_TYPES` for why
+    the order cannot be a function of this table. What the molecules are
+    still good for is catching a raw set that does not belong to this
+    vocabulary, which is the case `thesis.generate.dataset` screens and
+    this asserts rather than assumes.
+
+    `manifest`, when given, is the thesis side's record. The two lists
+    are written in two repositories and a drift between them would make
+    the manifest a wrong description of the model's inputs, so they are
+    compared rather than trusted.
     """
-    counts = {}
+    seen = set()
     for smiles in pairs["smiles"].unique():
         mol = Chem.MolFromSmiles(smiles, sanitize=False)
         mol = Chem.RemoveHs(mol)
         Chem.Kekulize(mol, clearAromaticFlags=True)
-        for symbol in {atom.GetSymbol() for atom in mol.GetAtoms()}:
-            counts[symbol] = counts.get(symbol, 0) + 1
-    return sorted(counts, key=lambda symbol: (-counts[symbol], symbol))
+        seen.update(atom.GetSymbol() for atom in mol.GetAtoms())
+
+    unlisted = sorted(seen - set(ATOM_TYPES))
+    if unlisted:
+        raise ValueError(
+            "the raw pairs carry %s, which has no one-hot column: this "
+            "vocabulary is GuacaMol's twelve, %s. Rebuild the raw set with "
+            "a thesis.generate.dataset that screens them "
+            "(ATOM_TYPES, decided 4 Dec 2026)." % (unlisted, ATOM_TYPES)
+        )
+
+    if manifest is not None:
+        recorded = (manifest.get("vocabulary") or {}).get("atom_decoder")
+        if recorded is not None and list(recorded) != ATOM_TYPES:
+            raise ValueError(
+                "the manifest records atom_decoder %s but this file holds "
+                "%s. The one-hot columns and their recorded description "
+                "disagree, so one of the two repositories is stale."
+                % (list(recorded), ATOM_TYPES)
+            )
+    return list(ATOM_TYPES)
 
 
 class ThesisTargetsDataModule(MolecularDataModule):
@@ -215,10 +259,11 @@ class ThesisTargetsInfos(AbstractDatasetInfos):
         self.need_to_strip = False
         self.compute_fcd = False
 
-        pairs = pd.read_csv(
-            osp.join(datamodule.datasets["train"].raw_dir, PAIRS_FILE)
-        )
-        self.atom_decoder = sorted_atom_types(pairs)
+        raw = datamodule.datasets["train"].raw_dir
+        pairs = pd.read_csv(osp.join(raw, PAIRS_FILE))
+        with open(osp.join(raw, MANIFEST_FILE)) as handle:
+            vocab_manifest = json.load(handle)
+        self.atom_decoder = sorted_atom_types(pairs, vocab_manifest)
         self.atom_encoder = {s: i for i, s in enumerate(self.atom_decoder)}
         self.num_atom_types = len(self.atom_decoder)
 

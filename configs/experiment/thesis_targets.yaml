@@ -95,8 +95,35 @@ model:
     # `load_pretrained_weights` refuses a state dict whose shapes
     # differ in anything but the y slot's condition columns, so a
     # mismatch here is an error at startup rather than a bad run.
-    n_layers: 9
+    #
+    # **This is GuacaMol's architecture verbatim** (configs/experiment/
+    # guacamol.yaml), because DeFoG's released GuacaMol checkpoint is
+    # what the fine-tune starts from. Corrected 4 Dec 2026: this block
+    # used to set `n_layers: 9` and nothing else, so the widths came
+    # from configs/model/discrete.yaml -- the 5-layer default, not any
+    # checkpoint's shape. It could not load a released checkpoint on
+    # four counts at once:
+    #
+    #     n_layers           9  -> 12
+    #     rrwp_steps        12  -> 20   (was the default's)
+    #     hidden_mlp_dims.y 128 -> 256  (was the default's)
+    #     hidden_dims.dy     64 -> 128  (was the default's)
+    #     hidden_dims.dim_ffy 128 -> 256 (was the default's)
+    #
+    # `dx`, `de`, `n_head`, `dim_ffX` and `dim_ffE` already agreed, so
+    # the X and E paths were compatible and only depth, RRWP and the
+    # whole y path were not. All three molecular checkpoints -- moses,
+    # guacamol, zinc -- share these values, so this is not specific to
+    # GuacaMol beyond the atom vocabulary.
+    #
+    # The y slot is the one thing that may differ from the checkpoint:
+    # the condition adds leading columns to `mlp_in_y[0]`, which
+    # `general.fine_tune_from` widens on load.
+    n_layers: 12
     transition: marginal
+    rrwp_steps: 20
+    hidden_mlp_dims: {'X': 256, 'E': 128, 'y': 256}
+    hidden_dims: {'dx': 256, 'de': 64, 'dy': 128, 'n_head': 8, 'dim_ffX': 256, 'dim_ffE': 128, 'dim_ffy': 256}
 
 dataset:
     pin_memory: True

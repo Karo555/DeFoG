@@ -175,19 +175,23 @@ class ThesisTargetsDataset(InMemoryDataset):
         torch.save(self.collate(data_list), self.processed_paths[0])
 
 
-#: The atom vocabulary, fixed to `guacamol_dataset.atom_decoder` and in
-#: its order. Decided 4 Dec 2026, mirrored by
-#: `thesis.generate.dataset.ATOM_TYPES`, which screens anything else out
-#: and records this list in the manifest.
+#: The atom vocabulary, fixed to `zinc_dataset.atom_decoder` and in its
+#: order. Decided 4 Dec 2026, corrected to ZINC on 5 Dec; mirrored by
+#: `thesis.generate.dataset.ATOM_TYPES`, which screens anything else
+#: out and records this list in the manifest.
+#:
+#: **ZINC, not GuacaMol, and the bonds are why.** This dataset kekulises
+#: with `clearAromaticFlags=True`, so it has three bond types and four
+#: edge classes counting "none". GuacaMol and MOSES keep `BT.AROMATIC`
+#: and have five, so their checkpoints cannot load into a 4-wide E path
+#: whatever their atom sets look like. `zinc_dataset` kekulises the same
+#: way and is the only released molecular checkpoint with four.
 #:
 #: **The order is the contract.** A one-hot column is an index into this
-#: tuple, and DeFoG's released GuacaMol checkpoint -- which the
-#: fine-tune starts from -- has columns that are indices into
-#: GuacaMol's list. The previous version ordered by frequency then
-#: symbol, which gives the same *set* in a different order: the
-#: checkpoint would load without error and every element would train as
-#: a different one.
-ATOM_TYPES = ["C", "N", "O", "F", "B", "Br", "Cl", "I", "P", "S", "Se", "Si"]
+#: list and the checkpoint's columns are indices into ZINC's. The same
+#: nine symbols in a different order load without any error and train
+#: every element as a different one -- no symptom but bad samples.
+ATOM_TYPES = ["C", "N", "O", "F", "P", "S", "Cl", "Br", "I"]
 
 
 def sorted_atom_types(pairs, manifest=None):
@@ -293,7 +297,18 @@ class ThesisTargetsInfos(AbstractDatasetInfos):
         self.n_nodes = datamodule.node_counts()
         self.node_types = datamodule.node_types()
         self.edge_types = datamodule.edge_counts()
-        self.valency_distribution = datamodule.valency_count(len(self.n_nodes) - 1)
+        # **`zinc=True` because this dataset has four edge classes.**
+        # `valency_count`'s multiplier is `[0, 1, 2, 3, 1.5]` -- no bond,
+        # single, double, triple, aromatic -- and the flag swaps it for
+        # `[0, 1, 2, 3]`. We kekulise, so there is no aromatic class and
+        # the five-wide multiplier raises on a 4-wide `edges_total`
+        # (job 27441837). The flag is named for ZINC because ZINC is the
+        # other kekulised dataset here; it means "four edge classes",
+        # which is also why ZINC's is the checkpoint this fine-tunes
+        # from. See `ATOM_TYPES`.
+        self.valency_distribution = datamodule.valency_count(
+            len(self.n_nodes) - 1, zinc=True
+        )
         self.max_weight = 1000
 
         self.complete_infos(n_nodes=self.n_nodes, node_types=self.node_types)

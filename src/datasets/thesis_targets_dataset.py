@@ -259,7 +259,17 @@ class ThesisTargetsInfos(AbstractDatasetInfos):
         self.need_to_strip = False
         self.compute_fcd = False
 
-        raw = datamodule.datasets["train"].raw_dir
+        # **`train_dataset`, not `datasets["train"]`.** The datasets dict
+        # is a local in `ThesisTargetsDataModule.__init__` and is handed
+        # to `AbstractDataModule`, whose parent `LightningDataset` keeps
+        # the three as `train_dataset` / `val_dataset` / `test_dataset`.
+        # There is no `datasets` attribute to read. This file had it
+        # wrong in all three places from #102 until the first run that
+        # actually constructed the infos (job 27441163), because nothing
+        # before that had executed this line -- the dataset was built
+        # and staged, 593,060 train graphs and all, and then this
+        # raised.
+        raw = datamodule.train_dataset.raw_dir
         pairs = pd.read_csv(osp.join(raw, PAIRS_FILE))
         with open(osp.join(raw, MANIFEST_FILE)) as handle:
             vocab_manifest = json.load(handle)
@@ -304,7 +314,7 @@ class ThesisTargetsInfos(AbstractDatasetInfos):
         # (#20, #101). Read from the manifest the thesis side wrote
         # beside the table, so it describes the bytes actually loaded
         # rather than being copied into the run config by hand.
-        raw_dir = datamodule.datasets["train"].raw_dir
+        raw_dir = datamodule.train_dataset.raw_dir
         manifest_path = osp.join(raw_dir, MANIFEST_FILE)
         if not osp.exists(manifest_path):
             raise FileNotFoundError(
@@ -400,7 +410,7 @@ def get_smiles(datamodule):
     three times would make a generator that reproduces it look three
     times less novel than it is.
     """
-    raw_dir = datamodule.datasets["train"].raw_dir
+    raw_dir = datamodule.train_dataset.raw_dir
     pairs = pd.read_csv(osp.join(raw_dir, PAIRS_FILE))
     return {
         split: sorted(set(pairs[pairs["monitor_fold"] == split]["smiles"]))

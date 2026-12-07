@@ -44,6 +44,25 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         self.name = f"{cfg.dataset.name}_{cfg.general.name}"
         self.model_dtype = torch.float32
         self.conditional = cfg.general.conditional
+        # **The thesis path conditions on a target embedding, not a
+        # quantum property.** `conditional` has to be on for any
+        # conditioning at all, and upstream reads that as "the label is
+        # a psi4-computable property": `rdkit_functions.cond_sample_metric`
+        # calls `psi4.set_num_threads` and computes dipole moments and
+        # HOMO energies to check a sample against its requested value.
+        # That is right for QM9's `mu` and ZINC's `homo`, and meaningless
+        # for a 32-d gene embedding. Scoring a generated molecule against
+        # its target is the phase-1 activity head's job (thesis #27).
+        #
+        # Job 27495335 is what found this: psi4 is conda-only and absent
+        # here, so the run trained, sampled 256 molecules, computed
+        # validity, and then raised `NameError: name 'psi4' is not
+        # defined` inside the conditional metric. It is the fifth defect
+        # in this conditioning path and the only one that needs a sample
+        # to surface -- docs/defog_conditioning.md lists the other four.
+        self.target_conditioning = getattr(
+            cfg.general, "target_conditioning", False
+        )
         self.test_labels = test_labels
 
         # The thesis project's conditioning interface (#103). None for an
@@ -467,7 +486,11 @@ class GraphDiscreteFlowModel(pl.LightningModule):
                     val_counter=-1,
                     test=is_test,
                     local_rank=self.local_rank,
-                    labels=cur_labels if self.conditional else None,
+                    labels=(
+                        cur_labels
+                        if self.conditional and not self.target_conditioning
+                        else None
+                    ),
                 )
 
                 if i == 0:
@@ -496,7 +519,11 @@ class GraphDiscreteFlowModel(pl.LightningModule):
                 val_counter=-1,
                 test=is_test,
                 local_rank=self.local_rank,
-                labels=labels if self.conditional else None,
+                labels=(
+                    labels
+                    if self.conditional and not self.target_conditioning
+                    else None
+                ),
             )
 
         return to_log

@@ -138,6 +138,37 @@ Y_INPUT_BIAS = "model.mlp_in_y.0.bias"
 # Parameters that a pretrained unconditional checkpoint cannot have.
 NEW_PREFIX = "target_condition."
 
+#: Buffers that describe the *dataset*, not the model, and must never be
+#: taken from someone else's checkpoint.
+#:
+#: `molecular_metrics.py` registers four: `n_target_dist` (the node-count
+#: histogram), `valency_target_dist`, `node_target_dist` (atom-type
+#: distribution) and `edge_target_dist` (bond-type distribution). They
+#: are the references the sampling metrics score generated molecules
+#: against, so CLAUDE.md's rule that novelty is measured against the
+#: generator's own fine-tuning set applies to all of them.
+#:
+#: **Two of the four would load silently, and matching the vocabulary is
+#: what makes that possible.** Against DeFoG's ZINC checkpoint (job
+#: 27495335):
+#:
+#:     n_target_dist        ZINC  39  ours  466   shapes differ -> raised
+#:     valency_target_dist  ZINC 112  ours 1393   shapes differ -> raised
+#:     node_target_dist     ZINC   9  ours    9   same -> silent
+#:     edge_target_dist     ZINC   4  ours    4   same -> silent
+#:
+#: The first two raise only because this dataset reaches 465 heavy atoms
+#: where ZINC stops at 38. The last two have identical shapes precisely
+#: because `ATOM_TYPES` was fixed to ZINC's nine and both datasets
+#: kekulise to four edge classes -- so the better the vocabulary match,
+#: the quieter the corruption. Every metric afterwards would compare our
+#: generated molecules against ZINC's distributions.
+#:
+#: Dropped wholesale rather than per-name: anything under this prefix is
+#: a metric's view of its training data, and a future buffer added there
+#: should be excluded by default rather than discovered by a shape clash.
+DATASET_STATISTIC_PREFIX = "sampling_metrics."
+
 
 def load_pretrained_weights(model, path, condition_dim, map_location="cpu"):
     """Start a conditional fine-tune from an unconditional checkpoint.
@@ -180,8 +211,18 @@ def load_pretrained_weights(model, path, condition_dim, map_location="cpu"):
         )
 
     target = model.state_dict()
+    state = dict(state)
+
+    # The dataset's own statistics stay this dataset's. See
+    # DATASET_STATISTIC_PREFIX: two of the four would otherwise load
+    # without a murmur.
+    statistics = sorted(
+        name for name in state if name.startswith(DATASET_STATISTIC_PREFIX)
+    )
+    for name in statistics:
+        del state[name]
+
     if Y_INPUT_WEIGHT in state and Y_INPUT_WEIGHT in target:
-        state = dict(state)
         state[Y_INPUT_WEIGHT] = _widen_y_input(
             state[Y_INPUT_WEIGHT], target[Y_INPUT_WEIGHT], condition_dim
         )
@@ -195,7 +236,11 @@ def load_pretrained_weights(model, path, condition_dim, map_location="cpu"):
             "have, so it is a different architecture: %s"
             % (len(unexpected), sorted(unexpected)[:6])
         )
-    stray = [name for name in missing if not name.startswith(NEW_PREFIX)]
+    stray = [
+        name for name in missing
+        if not name.startswith(NEW_PREFIX)
+        and not name.startswith(DATASET_STATISTIC_PREFIX)
+    ]
     if stray:
         raise ConditionError(
             "%d parameter(s) of this model are absent from the checkpoint "

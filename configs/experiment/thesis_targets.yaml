@@ -76,7 +76,24 @@ train:
     # placeholder until an epoch has been timed on the real pair set;
     # what matters here is that it is far below DeFoG's 1000 for QM9.
     n_epochs: 100
-    batch_size: 256
+    # **64, matched to the molecule size, not copied from ZINC.**
+    # Upstream scales this with how large its molecules get:
+    #
+    #     zinc      max  38 heavy atoms   batch 256
+    #     moses     max ~27              batch 256
+    #     guacamol  max  88              batch  64
+    #
+    # Edge attention is (bs, n, n, n_head, df) per layer and the
+    # 12-layer stack keeps several of those for backward, so cost grows
+    # as batch x n^2. `MAX_ATOMS` is 100 here -- past GuacaMol's 88 --
+    # so 64 is the value upstream's own pattern implies.
+    #
+    # This read 256, taken from ZINC's config along with the
+    # architecture, and OOM'd a 95 GB GH200 three times: at 465 atoms
+    # with batch 256 (job 27525471) and 64 (27552028 before the cap),
+    # and again at 100 atoms with batch 256 (27552028), the last asking
+    # 2.11 GiB with 93.51 GiB already held.
+    batch_size: 64
     save_model: True
 
     # Below DeFoG's 2e-4, because this starts from trained weights and

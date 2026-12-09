@@ -152,13 +152,19 @@ NEW_PREFIX = "target_condition."
 #: what makes that possible.** Against DeFoG's ZINC checkpoint (job
 #: 27495335):
 #:
-#:     n_target_dist        ZINC  39  ours  466   shapes differ -> raised
-#:     valency_target_dist  ZINC 112  ours 1393   shapes differ -> raised
+#:     n_target_dist        ZINC  39  ours  101   shapes differ -> raised
+#:     valency_target_dist  ZINC 112  ours  298   shapes differ -> raised
 #:     node_target_dist     ZINC   9  ours    9   same -> silent
 #:     edge_target_dist     ZINC   4  ours    4   same -> silent
 #:
-#: The first two raise only because this dataset reaches 465 heavy atoms
-#: where ZINC stops at 38. The last two have identical shapes precisely
+#: The first two are `max_n_nodes + 1` and `3 * max_n_nodes - 2`
+#: (`abstract_dataset.valency_count`), so they are derivable rather than
+#: merely observed -- and ZINC's 112 pins its own maximum at 38 heavy
+#: atoms, independently of its config. The job above read 466 and 1393,
+#: measured when this dataset still reached 465 atoms; `MAX_ATOMS` caps
+#: it at 100 now, so they are 101 and 298, and still differ from ZINC's,
+#: which is what keeps them loud. The last two have identical shapes
+#: precisely
 #: because `ATOM_TYPES` was fixed to ZINC's nine and both datasets
 #: kekulise to four edge classes -- so the better the vocabulary match,
 #: the quieter the corruption. Every metric afterwards would compare our

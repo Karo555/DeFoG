@@ -219,9 +219,10 @@ def sorted_atom_types(pairs, manifest=None):
     if unlisted:
         raise ValueError(
             "the raw pairs carry %s, which has no one-hot column: this "
-            "vocabulary is GuacaMol's twelve, %s. Rebuild the raw set with "
-            "a thesis.generate.dataset that screens them "
-            "(ATOM_TYPES, decided 4 Dec 2026)." % (unlisted, ATOM_TYPES)
+            "vocabulary is ZINC's nine, %s. Rebuild the raw set with "
+            "a thesis.generate.dataset that screens them (ATOM_TYPES, "
+            "decided 4 Dec 2026 and corrected to ZINC's on 5 Dec)."
+            % (unlisted, ATOM_TYPES)
         )
 
     if manifest is not None:

@@ -917,11 +917,30 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             # 250,001), negative inputs raise instead of becoming NaN,
             # and the amplification is bounded.
             guidance_weight = self.cfg.general.guidance_weight
+            # **The cap is read, not defaulted, on the thesis path
+            # (#139).** It decides the sample wherever the unconditional
+            # rate is tiny, so `guidance_weight: 2.0` in a run record
+            # with the cap left as a literal in the source describes two
+            # different experiments. `float()` because YAML reads `1e3`
+            # as a string -- the float resolver wants a decimal point --
+            # so a config written that way would otherwise reach torch
+            # as text.
+            #
+            # An upstream conditional dataset (QM9, TLS) reaches this
+            # branch too and its config has no such key, so it keeps the
+            # module default rather than being made to declare a thesis
+            # parameter.
+            if self.target_conditioning:
+                max_amplification = float(
+                    self.cfg.general.guidance_max_amplification
+                )
+            else:
+                max_amplification = conditioning.DEFAULT_MAX_AMPLIFICATION
             R_t_X = conditioning.guided_rate_matrix(
-                R_t_X, R_t_X_uncond, guidance_weight
+                R_t_X, R_t_X_uncond, guidance_weight, max_amplification
             )
             R_t_E = conditioning.guided_rate_matrix(
-                R_t_E, R_t_E_uncond, guidance_weight
+                R_t_E, R_t_E_uncond, guidance_weight, max_amplification
             )
 
         prob_X, prob_E = self.compute_step_probs(

@@ -49,6 +49,16 @@ from condition import ConditionError, TargetCondition
 # builder on the thesis side writes these; see issue #102.
 REQUIRED_INFOS = ("condition_mean", "condition_std", "condition_embedding_dim")
 
+# The guidance cap, named once (#139). It bounds how far guidance may
+# push a transition above its conditional rate, and it is load-bearing
+# exactly where guidance is being swept: where the unconditional rate is
+# positive but very small the ratio is genuinely enormous, and with no
+# clamp it decides the sample. The thesis path reads it from
+# `general.guidance_max_amplification` so a run records it; this stays
+# the default for an upstream conditional dataset, whose config has no
+# such key.
+DEFAULT_MAX_AMPLIFICATION = 1e3
+
 
 def from_infos(dataset_infos, cfg):
     """The `TargetCondition` for this run, or `None` for every other kind.
@@ -337,7 +347,10 @@ def training_condition(module, y, generator=None):
     return module(y.float(), drop=drop)
 
 
-def guided_rate_matrix(conditional, unconditional, weight, max_amplification=1e3):
+def guided_rate_matrix(
+    conditional, unconditional, weight,
+    max_amplification=DEFAULT_MAX_AMPLIFICATION,
+):
     """Classifier-free guidance on a rate matrix.
 
     Thin pass-through to `condition.guidance`, kept here so the model

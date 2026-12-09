@@ -67,6 +67,20 @@ general:
     # has to be swept rather than inherited.
     guidance_weight: 2.0
 
+    # How far guidance may push a transition above its conditional rate
+    # (#139). It was a literal in three places and in no run record,
+    # which made `guidance_weight: 2.0` describe two different
+    # experiments: where the unconditional rate is positive but very
+    # small the ratio is enormous, and the cap is what decides the
+    # sample there. 1e3 is the value every run so far used, so nothing
+    # moves -- what changes is that the run says it.
+    #
+    # Written `1000.0`, not `1e3`: YAML's float resolver wants a decimal
+    # point, so `1e3` and even `1e+3` parse as *strings*. The call site
+    # coerces, but a config that reads as text is a trap for the next
+    # key written here.
+    guidance_max_amplification: 1000.0
+
     # Both null: a run states them, or it does not start.
     fine_tune_from: null
     frozen_rows_sha256: null

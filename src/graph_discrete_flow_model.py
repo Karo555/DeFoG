@@ -263,6 +263,17 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         return
 
     def on_validation_epoch_end(self) -> None:
+        # **The sanity check is not a validation of this run.**
+        # Lightning runs `num_sanity_val_steps` before training, this
+        # hook fires for it, and at `sample_every_val: 1` it samples the
+        # *un-fine-tuned* weights and writes `val_epoch0_res_*.txt`. The
+        # collector then reports a validation with no checkpoint beside
+        # it, and "best validity" can name epoch 0 -- the model before
+        # the fine-tune -- as the answer (#25).
+        if getattr(self.trainer, "sanity_checking", False):
+            self.print("Sanity check: not sampling, not recorded.")
+            return
+
         self.val_counter += 1
         if self.val_counter % self.cfg.general.sample_every_val == 0:
             print("Starting to sample")

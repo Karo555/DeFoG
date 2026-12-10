@@ -305,7 +305,16 @@ def main(cfg: DictConfig):
             # empty directory and refuses -- correctly, but the work is
             # gone. The periodic checkpoints stay as they were; this is
             # the floor under them (#25).
+            #
+            # **`save_on_train_epoch_end=True` is what makes it one.**
+            # Lightning's `_should_save_on_train_epoch_end()` returns
+            # False whenever `check_val_every_n_epoch != 1`, so with the
+            # cadence this experiment uses both saves would run from
+            # `on_validation_end` -- the same five-epoch boundary the
+            # periodic checkpoint already writes on, and `save_last`
+            # would buy exactly nothing.
             save_last=True,
+            save_on_train_epoch_end=True,
         )
         callbacks.append(checkpoint_callback)
 
@@ -320,6 +329,22 @@ def main(cfg: DictConfig):
     # one. `save_top_k=-1` keeps every checkpoint, so *selection* stays
     # post hoc either way.
     patience = getattr(cfg.general, "early_stopping_patience", None)
+    if patience and cfg.general.sample_every_val != 1:
+        # **Refused rather than silently halved.** EarlyStopping is
+        # evaluated at every `on_validation_end`, while the metric it
+        # monitors is only produced on a sampling validation, and
+        # `trainer.callback_metrics` is not cleared between epochs. So
+        # with `sample_every_val > 1` the non-sampling validations
+        # re-score a stale value as a non-improvement, and a patience
+        # of six becomes three real measurements -- a stop that looks
+        # configured and is not.
+        raise ValueError(
+            "general.early_stopping_patience needs sample_every_val == 1, "
+            f"and it is {cfg.general.sample_every_val}: the monitored metric "
+            "is only produced on a sampling validation, so the patience "
+            "would count stale repeats as non-improvements. Set one or the "
+            "other."
+        )
     if patience:
         callbacks.append(
             EarlyStopping(

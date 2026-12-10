@@ -22,7 +22,7 @@ import hydra
 from omegaconf import DictConfig
 import pytorch_lightning as pl
 from pytorch_lightning import Trainer
-from pytorch_lightning.callbacks import ModelCheckpoint
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_lightning.utilities.warnings import PossibleUserWarning
 
 from src import utils
@@ -299,8 +299,40 @@ def main(cfg: DictConfig):
             save_top_k=-1,
             every_n_epochs=cfg.general.sample_every_val
             * cfg.general.check_val_every_n_epochs,
+            # **`last.ckpt`, rewritten every epoch.** Without it a job
+            # killed on the wall in the fourth epoch of a five-epoch
+            # window writes nothing, and the chained successor finds an
+            # empty directory and refuses -- correctly, but the work is
+            # gone. The periodic checkpoints stay as they were; this is
+            # the floor under them (#25).
+            save_last=True,
         )
         callbacks.append(checkpoint_callback)
+
+    # **Early stopping, off unless a run asks for it.** The signal is
+    # sampled validity, which is the only live scalar at validation time
+    # -- `cond_mae` and `fcd` are sentinels until #27 wires the scorer --
+    # and it is measured on a few hundred samples, so it is noisy. That
+    # makes it a poor convergence criterion and a good failure detector:
+    # a fine-tune whose validity does not improve across several
+    # validations is broken, and the point of this is to stop an 81-hour
+    # run that is already dead rather than to shave epochs off a healthy
+    # one. `save_top_k=-1` keeps every checkpoint, so *selection* stays
+    # post hoc either way.
+    patience = getattr(cfg.general, "early_stopping_patience", None)
+    if patience:
+        callbacks.append(
+            EarlyStopping(
+                monitor="val/validity",
+                mode="max",
+                patience=int(patience),
+                min_delta=float(
+                    getattr(cfg.general, "early_stopping_min_delta", 0.0) or 0.0
+                ),
+                check_finite=True,
+                verbose=True,
+            )
+        )
 
     if cfg.train.ema_decay > 0:
         ema_callback = utils.EMA(decay=cfg.train.ema_decay)

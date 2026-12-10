@@ -282,6 +282,20 @@ class GraphDiscreteFlowModel(pl.LightningModule):
                 for key, value in to_log.items():
                     file.write(f"{key}: {value}\n")
 
+            # **Logged as well as written.** The file is the record; this
+            # is what a callback can see. `Trainer(logger=[])` means
+            # nothing persists these, so the only consumer is
+            # EarlyStopping -- which cannot monitor a number that never
+            # reaches Lightning (#25). Scalars only: `to_log` also holds
+            # per-atom distances, and a callback has no use for 25 of
+            # them.
+            for key in ("Validity", "Uniqueness", "Novelty"):
+                if key in to_log:
+                    self.log(
+                        f"val/{key.lower()}", float(to_log[key]),
+                        on_epoch=True, prog_bar=False, sync_dist=True,
+                    )
+
         self.print("Finished validation.")
 
     def on_test_epoch_start(self) -> None:

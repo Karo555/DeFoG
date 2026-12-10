@@ -46,6 +46,23 @@ general:
     check_val_every_n_epochs: 5
     sample_every_val: 1
 
+    # **Early stopping: a failure detector, not a convergence
+    # criterion** (#25). The only live scalar at validation time is
+    # sampled validity -- `cond_mae` and `fcd` are sentinels until #27
+    # wires the scorer -- and it is measured on a few hundred samples,
+    # so it is too noisy to decide "converged". What it can decide is
+    # "broken": a fine-tune whose validity has not improved across six
+    # validations, which at the cadence above is thirty epochs, is not
+    # going to.
+    #
+    # The patience counts *validations*, not epochs. null turns it off,
+    # and off is a defensible choice: `save_top_k=-1` keeps every
+    # checkpoint, so which model is reported is decided afterwards
+    # either way, and the only thing early stopping buys is the GPU
+    # hours of a dead run.
+    early_stopping_patience: 6
+    early_stopping_min_delta: 0.005
+
     samples_to_generate: 256
     samples_to_save: 16
     chains_to_save: 1

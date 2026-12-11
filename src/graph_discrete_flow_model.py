@@ -24,6 +24,7 @@ from flow_matching.time_distorter import TimeDistorter
 from flow_matching.rate_matrix import RateMatrixDesigner
 from flow_matching.utils import p_xt_g_x1
 from flow_matching import flow_matching_utils
+from analysis.rdkit_functions import build_molecule, mol2smiles
 
 
 class GraphDiscreteFlowModel(pl.LightningModule):
@@ -360,6 +361,20 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         """
         if self.target_condition is None:
             return None, None
+        _, node_ids = self._targets_in_fold()
+        picked = torch.randint(
+            len(node_ids), (batch_size,), device="cpu"
+        ).tolist()
+        chosen = [int(node_ids[i]) for i in picked]
+        return chosen, self.dataset_info.embeddings_for(chosen)
+
+    def _targets_in_fold(self):
+        """The sampling fold's targets, and its name. Validated here.
+
+        Shared by the two ways a batch gets its targets -- the random
+        draw above and #26's even plan below -- so a dataset that cannot
+        be conditioned fails with one message rather than two.
+        """
         infos = self.dataset_info
         missing = [
             name for name in ("targets_in_fold", "embeddings_for")
@@ -379,11 +394,84 @@ class GraphDiscreteFlowModel(pl.LightningModule):
                 "conditional sample cannot be drawn. general.sample_fold "
                 "names the thesis split's folds: train, val, test." % fold
             )
-        picked = torch.randint(
-            len(node_ids), (batch_size,), device="cpu"
-        ).tolist()
-        chosen = [int(node_ids[i]) for i in picked]
-        return chosen, infos.embeddings_for(chosen)
+        return fold, node_ids
+
+    def _target_plan(self, total):
+        """The target each generation is drawn for, read from a file (#26).
+
+        `None` -- keep upstream's random draw -- unless this is the
+        target-conditioned path and `general.sample_plan` names a file.
+
+        **Why not a draw.** Drawing with replacement over a few hundred
+        held-out targets spreads a fixed budget multinomially: per-target
+        counts differ by a factor of two or more, and a per-target metric
+        then mixes "this target is hard" with "this target got sixteen
+        samples". #26 asks for thousands of molecules *per* target, which
+        is an allocation, not a draw.
+
+        **Why a file rather than a count here.** The allocation is built
+        by `thesis.generate.plan`, which writes it with a manifest beside
+        it: the run then has an on-disk statement of which target every
+        generation was for, readable before the GPU is involved, and the
+        arithmetic lives where this project's test suite can reach it.
+        A count in this config would have put it where neither is true.
+
+        The plan is consumed in order, so a job killed by the wall
+        leaves whatever prefix it reached -- which is why the thesis side
+        writes it target-major: complete targets, then nothing.
+        """
+        if self.target_condition is None:
+            return None
+        path = getattr(self.cfg.general, "sample_plan", None)
+        if path is None:
+            return None
+        path = str(path)
+        if not os.path.isfile(path):
+            raise conditioning.ConditionError(
+                "general.sample_plan=%r does not exist. Build it with "
+                "`python -m thesis.generate.plan` in the thesis repository."
+                % path
+            )
+        frame = pd.read_csv(path)
+        if "target_node_id" not in frame.columns:
+            raise conditioning.ConditionError(
+                "general.sample_plan=%r has columns %s and no "
+                "target_node_id, so it does not say what to condition on."
+                % (path, list(frame.columns))
+            )
+        plan = [int(node) for node in frame["target_node_id"]]
+        if len(plan) != total:
+            raise conditioning.ConditionError(
+                "general.sample_plan=%r holds %d generations but this run "
+                "is sized for %d (final_model_samples_to_generate=%d x "
+                "num_sample_fold=%d). A plan shorter than the budget would "
+                "be read past its end; a longer one would leave its last "
+                "targets out, and a target with fewer samples than the "
+                "others is indistinguishable from a hard one in every "
+                "metric computed afterwards."
+                % (
+                    path,
+                    len(plan),
+                    total,
+                    int(self.cfg.general.final_model_samples_to_generate),
+                    int(self.cfg.general.num_sample_fold),
+                )
+            )
+        # **The plan and `sample_fold` must agree.** Both name targets,
+        # so a plan built on val against `sample_fold: test` would run
+        # and report held-out numbers for the wrong fold.
+        # `embeddings_for` would not catch it: every fold's targets are
+        # in the conditioning table, by #102's design.
+        fold, node_ids = self._targets_in_fold()
+        outside = sorted(set(plan) - {int(node) for node in node_ids})
+        if outside:
+            raise conditioning.ConditionError(
+                "general.sample_plan=%r names %d target(s) that are not in "
+                "fold %r of the conditioning table, e.g. %s. The plan and "
+                "general.sample_fold have to name the same fold."
+                % (path, len(outside), fold, outside[:5])
+            )
+        return plan
 
     def sample(self, is_test, save_samples, save_visualization):
 
@@ -418,6 +506,14 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         samples = []
         labels = []
         graph_id = 0
+        # **The plan is built once, before the loop.** It is a function
+        # of the plan file, so building it per batch would re-read and
+        # re-check that file for nothing; and the whole point is that
+        # batch k gets the slice following batch k-1's, which a
+        # per-batch draw cannot promise. `is_test` gates it because
+        # validation sampling draws a few hundred graphs for a validity
+        # number, where per-target coverage means nothing.
+        plan = self._target_plan(samples_to_generate) if is_test else None
         while samples_left_to_generate > 0:
             self.print(
                 f"Samples left to generate: {samples_left_to_generate}/"
@@ -435,7 +531,11 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             # `sample_batch` reached its `raise NotImplementedError`
             # on the first validation sampling pass -- Lightning's
             # sanity check, before any checkpoint is written.
-            cur_targets, cur_embeddings = self._draw_targets(to_generate)
+            if plan is None:
+                cur_targets, cur_embeddings = self._draw_targets(to_generate)
+            else:
+                cur_targets = plan[graph_id:graph_id + to_generate]
+                cur_embeddings = self.dataset_info.embeddings_for(cur_targets)
             cur_samples, cur_labels = self.sample_batch(
                 graph_id,
                 to_generate,
@@ -449,6 +549,23 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             )
             samples.extend(cur_samples)
             labels.extend(cur_labels)
+
+            # **Appended per batch, not written at the end.** Everything
+            # below this loop runs only if the loop finishes, so a job
+            # killed by the wall used to leave nothing at all -- which
+            # would make #26's target-major plan pointless, since its
+            # whole purpose is that a truncated run leaves a complete
+            # prefix of finished targets. Writing here is what makes
+            # that true.
+            #
+            # Only the planned path writes it: without a plan there is
+            # no allocation to record, and validation sampling would
+            # otherwise append a few hundred rows per epoch to a file
+            # with no epoch column.
+            if save_samples and plan is not None:
+                self._append_samples_csv(
+                    cur_samples, cur_labels, offset=graph_id
+                )
 
             graph_id += to_generate
             samples_left_to_save -= to_save
@@ -482,6 +599,72 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             print("Generated graphs saved.")
 
         return samples, labels
+
+    def _append_samples_csv(self, samples, labels, *, offset):
+        """`samples.csv`: one row per generation, with its target (#26).
+
+        Called once per sampling batch and appended to, with the header
+        written only for the batch that starts at zero. See the call
+        site for why it is not one write at the end.
+
+        **The join does not exist on disk otherwise.** `labels` carries
+        the node id each graph was drawn for (#103), and none of the
+        files written above carries it: `graphs.txt` and the pickle hold
+        graphs alone, and `final_smiles_all.csv` holds a bare SMILES
+        column written from inside `rdkit_functions`, which never sees
+        the labels.
+
+        **The whole molecule, fragments included.** That same
+        `rdkit_functions` keeps the largest fragment before it writes,
+        so its file cannot say whether a generation came out
+        disconnected -- and `thesis.eval.molecules` counts exactly that,
+        on the ground that a disconnected generation is a generator
+        failure and not a salt. `mol2smiles` on the built molecule gives
+        `A.B` for such a graph, and `None` when sanitisation fails,
+        which is the validity definition the thesis side reads.
+
+        `target_node_id` is empty for every path but the
+        target-conditioned one, where `labels` holds a condition vector
+        rather than an id; writing a tensor's repr into that column
+        would look like a target.
+        """
+        decoder = getattr(self.dataset_info, "atom_decoder", None)
+        if decoder is None:
+            self.print(
+                "this dataset has no atom_decoder, so samples.csv cannot be "
+                "written; the graphs and the pickle above are unaffected."
+            )
+            return
+        rows = []
+        for index, (item, label) in enumerate(zip(samples, labels)):
+            atom_types, edge_types = item[0], item[1]
+            smiles = mol2smiles(build_molecule(atom_types, edge_types, decoder))
+            rows.append(
+                {
+                    "graph_index": offset + index,
+                    "target_node_id": label if isinstance(label, int) else None,
+                    "n_atoms": int(atom_types.shape[0]),
+                    "smiles": smiles,
+                }
+            )
+        frame = pd.DataFrame(
+            rows, columns=["graph_index", "target_node_id", "n_atoms", "smiles"]
+        )
+        first = offset == 0
+        frame.to_csv(
+            "samples.csv",
+            index=False,
+            mode="w" if first else "a",
+            header=first,
+        )
+        self.print(
+            "samples.csv += %d generations (%d sanitised), %d written"
+            % (
+                len(frame),
+                int(frame["smiles"].notna().sum()),
+                offset + len(frame),
+            )
+        )
 
     def evaluate_samples(
         self,

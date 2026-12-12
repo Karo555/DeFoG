@@ -23,6 +23,25 @@ final_model_samples_to_save: 30
 final_model_chains_to_save: 20
 num_sample_fold: 1
 evaluate_all_checkpoints: False
+
+# **The target each generation is conditioned on (#26).** null keeps
+# upstream's draw -- one target per generation, uniform with replacement
+# over the sampling fold -- which is right for validation sampling and
+# wrong for a reported run: a fixed budget spread multinomially gives
+# per-target counts that differ by a factor of two, and a per-target
+# metric then mixes "this target is hard" with "this target got sixteen
+# samples".
+#
+# A path instead names a CSV with a `target_node_id` column, one row per
+# generation, consumed in order. `thesis.generate.plan` writes it, with
+# a manifest beside it, so the allocation is on disk and reviewable
+# before the GPU is involved. Read only on the target-conditioned path
+# and only at test time.
+#
+# Its length must equal final_model_samples_to_generate x
+# num_sample_fold, and every target in it must be in `sample_fold`.
+# Both are refused rather than trimmed.
+sample_plan: null
 save_samples: True  # Save samples at the final test step or not, normally only used at the last epoch or during inference
 
 # Conditional Generation

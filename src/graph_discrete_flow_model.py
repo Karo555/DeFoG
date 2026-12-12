@@ -420,12 +420,68 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         leaves whatever prefix it reached -- which is why the thesis side
         writes it target-major: complete targets, then nothing.
         """
-        if self.target_condition is None:
-            return None
         path = getattr(self.cfg.general, "sample_plan", None)
         if path is None:
             return None
         path = str(path)
+
+        # **Read before the conditioning check, not after.** A plan is
+        # only meaningful on the target-conditioned path, and returning
+        # None here would have let `general.sample_plan` be passed to an
+        # unconditioned run that then completed normally, wrote no
+        # samples.csv and said nothing -- against this method's own rule
+        # that a mismatch is refused rather than trimmed.
+        if self.target_condition is None:
+            raise conditioning.ConditionError(
+                "general.sample_plan=%r was given but this run is not "
+                "target-conditioned (general.conditional and "
+                "general.target_conditioning), so there is nothing for the "
+                "plan to condition. Drop the plan, or turn conditioning on."
+                % path
+            )
+
+        # **One sampling pass per process, because one file cannot
+        # describe several.** `samples.csv` has no column for which
+        # checkpoint or which grid point wrote a row, and `graph_id`
+        # restarts at zero on every pass, so a second pass would
+        # overwrite the first and the loss would be invisible. Three
+        # ways to get a second pass, all refused rather than recorded
+        # half-way:
+        if getattr(self.cfg.general, "evaluate_all_checkpoints", False):
+            raise conditioning.ConditionError(
+                "general.evaluate_all_checkpoints with general.sample_plan: "
+                "each checkpoint samples the whole plan again, into the same "
+                "samples.csv, with nothing in the file to tell the passes "
+                "apart. Sample one checkpoint per job."
+            )
+        if getattr(self.cfg.sample, "search", False):
+            raise conditioning.ConditionError(
+                "sample.search=%r with general.sample_plan: the search "
+                "samples the whole plan once per grid point, into the same "
+                "samples.csv, with nothing in the file to tell the points "
+                "apart. Run one setting per job -- which is also what makes "
+                "a sampled set attributable to the schedule that drew it."
+                % (self.cfg.sample.search,)
+            )
+        if int(self.cfg.general.num_sample_fold) > 1:
+            raise conditioning.ConditionError(
+                "general.num_sample_fold=%d with general.sample_plan: "
+                "`evaluate_samples` treats the folds as repeated draws and "
+                "reports mean +/- std over them, but an ordered plan makes "
+                "them a deterministic partition of the target set, so that "
+                "spread would be between-target variance printed where "
+                "sampling variance is expected."
+                % int(self.cfg.general.num_sample_fold)
+            )
+        self._planned_passes = getattr(self, "_planned_passes", 0) + 1
+        if self._planned_passes > 1:
+            raise conditioning.ConditionError(
+                "this is planned sampling pass %d in one process, and "
+                "samples.csv cannot say which pass a row came from. The "
+                "known routes to a second pass are refused above, so this "
+                "is a new one: report it rather than working around it."
+                % self._planned_passes
+            )
         if not os.path.isfile(path):
             raise conditioning.ConditionError(
                 "general.sample_plan=%r does not exist. Build it with "
@@ -514,6 +570,20 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         # validation sampling draws a few hundred graphs for a validity
         # number, where per-target coverage means nothing.
         plan = self._target_plan(samples_to_generate) if is_test else None
+        # **The saved pictures are not a spread over the fold.**
+        # `sample_batch` saves the head of each batch, and a plan is
+        # target-major, so every saved molecule and chain belongs to the
+        # plan's leading target or two. That is still a useful sanity
+        # look -- does this target get molecule-shaped output -- but read
+        # as a sample of the fold it would be badly misleading, and
+        # nothing in the file names says otherwise.
+        if plan is not None and (samples_left_to_save or chains_left_to_save):
+            self.print(
+                "note: the %d saved molecules and %d saved chains all come "
+                "from the plan's leading target(s), not from across the "
+                "fold; samples.csv is the complete record."
+                % (samples_left_to_save, chains_left_to_save)
+            )
         while samples_left_to_generate > 0:
             self.print(
                 f"Samples left to generate: {samples_left_to_generate}/"
@@ -638,17 +708,45 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         rows = []
         for index, (item, label) in enumerate(zip(samples, labels)):
             atom_types, edge_types = item[0], item[1]
-            smiles = mol2smiles(build_molecule(atom_types, edge_types, decoder))
+            # **Guarded, and the failure recorded in its own column.**
+            # This call now runs before `graphs.txt` and the pickle, so
+            # an exception here would leave a long job with no output at
+            # all -- the inverse of the partial prefix the call site
+            # promises. `mol2smiles` returns None for a sanitisation
+            # failure (MolSanitizeException derives from ValueError, so
+            # its own handler covers valence and kekulisation), and that
+            # None *is* the validity measurement. A crash is not, which
+            # is why it cannot share the column: an empty `smiles` with
+            # an empty `conversion_error` means RDKit refused the
+            # molecule, and an empty `smiles` beside an exception name
+            # means this code could not build one, which would otherwise
+            # be counted as the generator's failure.
+            error = ""
+            smiles = None
+            try:
+                smiles = mol2smiles(
+                    build_molecule(atom_types, edge_types, decoder)
+                )
+            except Exception as exception:  # noqa: BLE001 - see above
+                error = type(exception).__name__
             rows.append(
                 {
                     "graph_index": offset + index,
                     "target_node_id": label if isinstance(label, int) else None,
                     "n_atoms": int(atom_types.shape[0]),
                     "smiles": smiles,
+                    "conversion_error": error,
                 }
             )
         frame = pd.DataFrame(
-            rows, columns=["graph_index", "target_node_id", "n_atoms", "smiles"]
+            rows,
+            columns=[
+                "graph_index",
+                "target_node_id",
+                "n_atoms",
+                "smiles",
+                "conversion_error",
+            ],
         )
         first = offset == 0
         frame.to_csv(
@@ -657,6 +755,7 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             mode="w" if first else "a",
             header=first,
         )
+        broken = int((frame["conversion_error"] != "").sum())
         self.print(
             "samples.csv += %d generations (%d sanitised), %d written"
             % (
@@ -665,6 +764,19 @@ class GraphDiscreteFlowModel(pl.LightningModule):
                 offset + len(frame),
             )
         )
+        if broken:
+            self.print(
+                "    %d of them could not be built at all: %s. These are "
+                "recorded in conversion_error and are NOT a validity "
+                "measurement."
+                % (
+                    broken,
+                    sorted(
+                        set(frame.loc[frame["conversion_error"] != "",
+                                      "conversion_error"])
+                    ),
+                )
+            )
 
     def evaluate_samples(
         self,

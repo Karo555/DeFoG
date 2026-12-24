@@ -402,6 +402,19 @@ def main(cfg: DictConfig):
             map_location="cpu",
         )
         model.load_state_dict(blob["state_dict"])
+
+        # **The model has to be moved here, because nothing else will.**
+        # `trainer.fit` and `trainer.test` are the only things that put a
+        # LightningModule on the accelerator, and this branch returns
+        # before both: `GraphDiscreteFlowModel` is constructed on CPU and
+        # there is no `.to()` anywhere above. Left as it was, the
+        # ablation ran three forward passes a batch on CPU while the
+        # allocated GH200 sat idle -- and the job's one-hour wall is set
+        # on the premise that it does not, with ~27 minutes of that hour
+        # already spent on the bootstrap this branch sits below (#175).
+        if torch.cuda.is_available() and int(cfg.general.gpus) > 0:
+            model = model.cuda()
+        print("[ablation] model on", next(model.parameters()).device)
         condition_ablation.run(
             model,
             datamodule,

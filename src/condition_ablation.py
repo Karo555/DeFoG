@@ -163,11 +163,58 @@ def _losses(model, noisy_data, node_mask, X, E, y_t):
     )
 
 
-def run(model, datamodule, cfg, fold="val", max_batches=None):
+def _condition_spread(model, y_cond, y_permuted):
+    """How far apart the three conditions actually are at the input.
+
+    **Without this a zero delta has two readings and the record cannot
+    tell them apart.** `TargetCondition.reset_parameters` starts
+    `project.weight`, `project.bias` and `null` at exactly zero, which
+    is what gives the fine-tune its exact-copy warm start -- so a
+    projection that barely trained maps every target to nearly the same
+    vector, and `y_cond`, `y_permuted` and `y_null` are then all but
+    identical. The denoiser would pay nothing for the permutation while
+    using its condition perfectly well, because there was no
+    permutation to speak of. Given #25 -- `E_CE` 0.170 -> 0.169 over 35
+    epochs -- that is not a remote possibility.
+
+    #179 measured the projection's weight norm for both checkpoints
+    (1.258 at epoch 4, 2.103 at epoch 34) and found the condition
+    reached the denoiser with its width intact. This is the same
+    quantity, recorded beside the delta it qualifies rather than in
+    another run's record.
+    """
+    return {
+        "cond_vs_permuted": float(
+            (y_cond - y_permuted).norm(dim=1).mean().item()
+        ),
+        "cond_vs_null": float(
+            (y_cond - model.target_condition.null.unsqueeze(0))
+            .norm(dim=1)
+            .mean()
+            .item()
+        ),
+        "cond_norm": float(y_cond.norm(dim=1).mean().item()),
+        "projection_weight_norm": float(
+            model.target_condition.project.weight.norm().item()
+        ),
+        "null_norm": float(model.target_condition.null.norm().item()),
+    }
+
+
+def run(model, datamodule, cfg, fold="val", max_batches=None, write_every=25):
     """Measure the loss under the real, permuted and null condition.
 
     Writes `condition_ablation.json` in the Hydra run directory and
     returns the same dictionary.
+
+    **The record is written as it goes, not once at the end.** A job
+    killed on the wall after measuring three hundred batches would
+    otherwise leave nothing, and the launcher would report that the
+    measurement did not complete -- which is the lesson
+    `defog_sample.sbatch` records about writing `samples.csv` once at
+    the end of a sampling pass. `write_every` counts batches; the final
+    write happens regardless, so the file always ends complete and
+    `complete: true` says which it is.
     """
     if not getattr(cfg.general, "target_conditioning", False):
         raise ValueError(
@@ -195,10 +242,18 @@ def run(model, datamodule, cfg, fold="val", max_batches=None):
     torch.manual_seed(NOISE_SEED)
 
     arms = ("cond", "permuted", "null")
-    totals = {arm: {"X_CE": 0.0, "E_CE": 0.0, "total": 0.0} for arm in arms}
     per_batch = []
     batches = 0
-    skipped = {"no_edges": 0, "one_target": 0}
+    # `no_edges` is dropped entirely, as `training_step` drops it;
+    # `one_target_null_only` is measured, on its null arm alone.
+    skipped = {"no_edges": 0, "one_target_null_only": 0}
+
+    def write(complete):
+        return _write(
+            cfg, fold, per_batch, skipped, spread, complete=complete
+        )
+
+    spread = None
 
     with torch.no_grad():
         for index, data in enumerate(loader):
@@ -216,11 +271,23 @@ def run(model, datamodule, cfg, fold="val", max_batches=None):
             # itself, and two targets whose images happen to collide
             # would be treated as one. The raw vectors come straight
             # from the frozen table and are distinct by construction.
+            #
+            # **A batch with one distinct target keeps its null arm.**
+            # The permutation is undefined there, but `null - cond`
+            # needs no permutation, and dropping the batch whole is not
+            # neutral: the pairs table is sorted by `node_id` and PyG's
+            # loader does not shuffle val or test, so rows are
+            # target-contiguous and the batches that hold one target are
+            # exactly those of the *highest* pair-count targets -- the
+            # ones the generator saw most of. Those are the last rows
+            # that should leave the sample. `permuted` is omitted from
+            # such a row rather than set to the conditional value, so
+            # the paired statistics below count what was measured.
             try:
                 y_raw_permuted = _permute_rows(data.y, generator)
             except ValueError:
-                skipped["one_target"] += 1
-                continue
+                y_raw_permuted = None
+                skipped["one_target_null_only"] += 1
 
             # `model.target_condition(...)` rather than `.project(...)`:
             # the module standardises before projecting, and `project`
@@ -230,9 +297,19 @@ def run(model, datamodule, cfg, fold="val", max_batches=None):
             # a random tenth of rows replaced by the null would mix the
             # arms being compared.
             y_cond = model.target_condition(data.y.float())
-            y_permuted = model.target_condition(y_raw_permuted.float())
+            y_permuted = (
+                None
+                if y_raw_permuted is None
+                else model.target_condition(y_raw_permuted.float())
+            )
             y_null = model.target_condition.unconditional(y_cond.size(0))
             y_null = y_null.to(device)
+
+            # Recorded from the first batch that has a permutation to
+            # measure, so a zero delta can be read against how far apart
+            # the conditions were in the first place.
+            if spread is None and y_permuted is not None:
+                spread = _condition_spread(model, y_cond, y_permuted)
 
             dense_data, node_mask = utils.to_dense(
                 data.x, data.edge_index, data.edge_attr, data.batch
@@ -247,16 +324,18 @@ def run(model, datamodule, cfg, fold="val", max_batches=None):
 
             row = {"batch": index, "graphs": int(X.size(0))}
             for arm, y_t in zip(arms, (y_cond, y_permuted, y_null)):
+                if y_t is None:
+                    continue
                 x_ce, e_ce, total, n_x, n_e = _losses(
                     model, noisy_data, node_mask, X, E, y_t
                 )
-                totals[arm]["X_CE"] += x_ce
-                totals[arm]["E_CE"] += e_ce
-                totals[arm]["total"] += total
                 row[arm] = {"X_CE": x_ce, "E_CE": e_ce, "total": total}
                 row["nodes"], row["pairs"] = n_x, n_e
             per_batch.append(row)
             batches += 1
+
+            if write_every and batches % write_every == 0:
+                write(complete=False)
 
     if batches == 0:
         raise RuntimeError(
@@ -264,66 +343,120 @@ def run(model, datamodule, cfg, fold="val", max_batches=None):
             "a mean over zero batches." % skipped
         )
 
-    means = {
-        arm: {key: value / batches for key, value in totals[arm].items()}
-        for arm in arms
-    }
-    deltas = {
-        comparison: {
-            key: means[comparison][key] - means["cond"][key]
+    record = write(complete=True)
+
+    print("=== condition ablation (#189 P0.1), %s fold, %d batches" % (fold, batches))
+    for arm in arms:
+        values = record["mean"].get(arm)
+        if values is None:
+            continue
+        print(
+            "    %-9s X_CE %.4f  E_CE %.4f  total %.4f  (%d batches)"
+            % (
+                arm,
+                values["X_CE"],
+                values["E_CE"],
+                values["total"],
+                values["batches"],
+            )
+        )
+    for name, stat in record["paired_delta"].items():
+        if not name.endswith("/total"):
+            continue
+        print(
+            "    delta %-18s %+.5f +/- %.5f (sem) over %d batches, %d positive"
+            % (name, stat["mean"], stat["sem"], stat["batches"], stat["won"])
+        )
+    print("    condition spread:", record["condition_spread"])
+    print("    written to", record["path"])
+    return record
+
+
+def _write(cfg, fold, per_batch, skipped, spread, *, complete):
+    """The record as it stands, written to the Hydra run directory.
+
+    Called during the loop as well as at the end, so a wall kill leaves
+    the batches already measured. `complete` says which it is.
+    """
+    arms = ("cond", "permuted", "null")
+    means = {}
+    for arm in arms:
+        rows = [row[arm] for row in per_batch if arm in row]
+        if not rows:
+            continue
+        means[arm] = {
+            key: sum(row[key] for row in rows) / len(rows)
             for key in ("X_CE", "E_CE", "total")
         }
-        for comparison in ("permuted", "null")
-    }
+        # **The denominator is this arm's own batch count.** `permuted`
+        # is absent from a one-target batch, so dividing all three by
+        # the same count would scale that arm down and manufacture a
+        # delta out of the bookkeeping.
+        means[arm]["batches"] = len(rows)
 
     # Paired over batches, which is what the shared noise draw buys: the
     # spread of the difference is far below the spread of either arm.
+    # Only batches where both arms were measured enter a pair.
     paired = {}
     for comparison in ("permuted", "null"):
         for key in ("X_CE", "E_CE", "total"):
-            diffs = torch.tensor(
-                [row[comparison][key] - row["cond"][key] for row in per_batch]
-            )
+            diffs = [
+                row[comparison][key] - row["cond"][key]
+                for row in per_batch
+                if comparison in row and "cond" in row
+            ]
+            if not diffs:
+                continue
+            count = len(diffs)
+            mean = sum(diffs) / count
+            if count > 1:
+                variance = sum((value - mean) ** 2 for value in diffs) / (count - 1)
+                std = variance ** 0.5
+            else:
+                std = 0.0
             paired["%s/%s" % (comparison, key)] = {
-                "mean": float(diffs.mean()),
-                "std": float(diffs.std()) if diffs.numel() > 1 else 0.0,
-                "won": int((diffs > 0).sum()),
-                "batches": int(diffs.numel()),
+                "mean": mean,
+                # **Both, because the two answer different questions and
+                # the launcher prints one of them.** `std` is the spread
+                # of the per-batch differences; `sem` is the uncertainty
+                # on their mean, which is what decides whether a delta
+                # is distinguishable from zero. Reporting `std` as
+                # though it were `sem` overstates the uncertainty by
+                # sqrt(n) -- at 400 batches, a factor of 20 -- which
+                # would read a real effect as the null this measurement
+                # exists to avoid declaring falsely.
+                "std": std,
+                "sem": std / (count ** 0.5) if count > 1 else 0.0,
+                "won": sum(1 for value in diffs if value > 0),
+                "batches": count,
             }
 
     record = {
         "issue": 189,
         "what": "loss under the real, permuted and null condition, on one "
                 "shared noise draw per batch",
+        "complete": bool(complete),
         "run": str(cfg.general.name),
         "checkpoint": str(cfg.general.test_only),
         "fold": fold,
         "noise_seed": NOISE_SEED,
         "condition_dim": int(cfg.general.condition_dim),
         "lambda_E": float(cfg.model.lambda_train[0]),
-        "batches": batches,
+        "batches": len(per_batch),
         "skipped": skipped,
+        "condition_spread": spread,
         "mean": means,
-        "delta": deltas,
         "paired_delta": paired,
         "per_batch": per_batch,
     }
 
     path = os.path.join(os.getcwd(), "condition_ablation.json")
-    with open(path, "w") as handle:
+    # Written beside and moved into place: a wall kill during the write
+    # itself would otherwise leave a truncated JSON file, which is worse
+    # than a stale complete one because nothing downstream can parse it.
+    temporary = path + ".partial"
+    with open(temporary, "w") as handle:
         json.dump(record, handle, indent=2)
-
-    print("=== condition ablation (#189 P0.1), %s fold, %d batches" % (fold, batches))
-    for arm in arms:
-        print(
-            "    %-9s X_CE %.4f  E_CE %.4f  total %.4f"
-            % (arm, means[arm]["X_CE"], means[arm]["E_CE"], means[arm]["total"])
-        )
-    for comparison in ("permuted", "null"):
-        stat = paired["%s/total" % comparison]
-        print(
-            "    delta %-9s total %+.4f +/- %.4f over %d batches, %d of them positive"
-            % (comparison, stat["mean"], stat["std"], stat["batches"], stat["won"])
-        )
-    print("    written to", path)
+    os.replace(temporary, path)
+    record["path"] = path
     return record

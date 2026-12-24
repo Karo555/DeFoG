@@ -30,6 +30,7 @@ from metrics.abstract_metrics import TrainAbstractMetricsDiscrete
 from graph_discrete_flow_model import GraphDiscreteFlowModel
 from models.extra_features import DummyExtraFeatures, ExtraFeatures
 import conditioning
+import condition_ablation
 
 
 warnings.filterwarnings("ignore", category=PossibleUserWarning)
@@ -381,6 +382,34 @@ def main(cfg: DictConfig):
         log_every_n_steps=50 if name != "debug" else 1,
         logger=[],
     )
+
+    # **The condition ablation, before any sampling (thesis #189, P0.1).**
+    # It is an evaluation of the trained weights, not a sampling run, and
+    # it must not pay for one: `trainer.test` would sample
+    # `final_model_samples_to_generate` molecules first. Placed here it
+    # reuses the whole bootstrap above -- the dataset, the architecture
+    # from the checkpoint's own config, and the `frozen_rows_sha256` pin
+    # -- and then exits.
+    if getattr(cfg.general, "condition_ablation", False):
+        if not cfg.general.test_only:
+            raise ValueError(
+                "condition_ablation needs general.test_only: it measures a "
+                "trained checkpoint, and the weights built above are the "
+                "fresh ones."
+            )
+        blob = torch.load(
+            hydra.utils.to_absolute_path(cfg.general.test_only),
+            map_location="cpu",
+        )
+        model.load_state_dict(blob["state_dict"])
+        condition_ablation.run(
+            model,
+            datamodule,
+            cfg,
+            fold=str(cfg.general.sample_fold),
+            max_batches=cfg.general.condition_ablation_batches,
+        )
+        return
 
     if not cfg.general.test_only and cfg.general.generated_path is None:
         trainer.fit(model, datamodule=datamodule, ckpt_path=cfg.general.resume)

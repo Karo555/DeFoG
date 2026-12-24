@@ -98,6 +98,27 @@ general:
     # key written here.
     guidance_max_amplification: 1000.0
 
+    # **The condition ablation (thesis #189, P0.1).** Off by default:
+    # it replaces the run with an evaluation and returns before
+    # `trainer.fit`, so a training job that set it by accident would
+    # train nothing. A run turns it on with `general.condition_ablation=True`
+    # and `general.test_only=<ckpt>`; `general.sample_fold` picks the fold.
+    #
+    # It measures the loss under the real condition, under a condition
+    # deranged across targets, and under the learned null, on one shared
+    # noise draw per batch -- the phase-2 analogue of #67's
+    # shuffled-graph control. Nothing in the fine-tune ever touched the
+    # condition: `y_CE` is -1.000 throughout because `lambda_train`
+    # weights the y loss at zero, which is right for an input, and
+    # `cond_mae` / `cond_val` are sentinels.
+    condition_ablation: False
+
+    # How many batches to measure; null is the whole fold. The paired
+    # design means the spread of the *difference* is what matters, so a
+    # few hundred batches already resolve it -- but the default states
+    # the fold rather than a number someone has to justify.
+    condition_ablation_batches: null
+
     # Both null: a run states them, or it does not start.
     fine_tune_from: null
     frozen_rows_sha256: null

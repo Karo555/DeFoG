@@ -248,12 +248,15 @@ def run(model, datamodule, cfg, fold="val", max_batches=None, write_every=25):
     # `one_target_null_only` is measured, on its null arm alone.
     skipped = {"no_edges": 0, "one_target_null_only": 0}
 
+    # Filled from the first batch that has a permutation to measure; the
+    # closure below reads it at call time, so a write before that point
+    # records `null` for it rather than a stale value.
+    spread = None
+
     def write(complete):
         return _write(
             cfg, fold, per_batch, skipped, spread, complete=complete
         )
-
-    spread = None
 
     with torch.no_grad():
         for index, data in enumerate(loader):

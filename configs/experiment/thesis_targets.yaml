@@ -154,10 +154,56 @@ train:
     lr: 0.00005
 
 sample:
+    # **The step count is not settled.** 500 is what a fine-tune's own
+    # validation sampling runs at. #26 swept it on the val fold and read
+    # a saturation at 250, but it swept at `eta: 0` -- see below -- so
+    # that sweep describes a sampler this file no longer configures and
+    # its answer does not carry over. The thesis issue tracker holds the
+    # re-run; until it reports, nothing here should be quoted as tuned.
     sample_steps: 500
     time_distortion: 'polydec'
+
+    # **omega 0: measured, not inherited.** Target guidance is the knob
+    # that did nothing useful in #189's grid. At `eta: 0` it *hurt*
+    # (connected validity 0.1797 -> 0.1406) and at `eta: 300` it was
+    # within noise on validity and slightly worse connected
+    # (0.7799 -> 0.7643). It costs an extra forward pass per step, so
+    # off is the cheaper of two indistinguishable options. Upstream's
+    # ZINC config carries 0.1; that difference is deliberate here.
     omega: 0
-    eta: 0
+
+    # **eta 300, and this is the correction that mattered most in phase
+    # 2** (#189, P1.2, measured 25 Dec 2026). `eta` scales the
+    # stochasticity of the detailed-balance rate matrix
+    # (`flow_matching/rate_matrix.py`: `Rdb_t_X = pt_vals_X * x_mask *
+    # self.eta`), which is what lets the sampler revisit a transition it
+    # has already made. At 0 it cannot, and a wrongly placed "no bond"
+    # is permanent -- which is exactly the failure phase 2 spent three
+    # weeks reading as a conditioning result.
+    #
+    # Grid at `epoch=4`, 100 steps, 768 generations a cell:
+    #
+    #     eta    0   omega 0      validity 0.4062   connected 0.1797
+    #     eta    0   omega 0.1    validity 0.3451   connected 0.1406
+    #     eta   50   omega 0      validity 0.8750   connected 0.6901
+    #     eta  300   omega 0      validity 0.9414   connected 0.7799
+    #     eta  300   omega 0.1    validity 0.9570   connected 0.7643
+    #
+    # **4.3x on connected validity**, at the value upstream publishes for
+    # ZINC, which is the checkpoint this fine-tunes from. Novelty stays
+    # 1.0000 and diversity 0.887, so the gain is not collapse onto the
+    # training set.
+    #
+    # This read 0 from the first commit of the file, taken from
+    # `configs/sample/` and never argued for, while every other key here
+    # carried a reason. It is the one number in phase 2 that was a
+    # default rather than a decision.
+    #
+    # **It is a sample-quality knob and says nothing about
+    # conditioning**: no measurement yet shows the condition reaching
+    # the molecules, and a set sampled at eta 300 is not comparable with
+    # one sampled at eta 0.
+    eta: 300
 
 model:
     # Must match the pretrained checkpoint being fine-tuned from:
